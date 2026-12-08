@@ -29,6 +29,22 @@ STAGE7_INIT=results/tienkung3_stage6/train_continued/last.pt STAGE7_ITERATIONS=1
   bash scripts/train_tienkung3_stage7.sh results/tienkung3_stage7/retrained
 ```
 
+### 10k 训练
+
+`data/tienkung3_10k/` 保留了原 10k 筛选后实际用于训练的 9,153 条天工轨迹。其中 4,444 条也用于 Stage 7。两个目录都包含可直接读取的 NPZ。10k 脚本在启动时校验文件摘要，并读取对应的动作先验与 Stage 6 权重。
+
+```bash
+# 原 10k 配置，默认 8,192 个并行环境，120,000 轮
+bash scripts/train_tienkung_10k.sh
+
+# 减少并行环境与批量大小
+STAGE7_NUM_ENVS=2048 STAGE7_WM_BATCH=1024 STAGE7_PI_BATCH=1024 bash scripts/train_tienkung_10k.sh
+```
+
+10k 训练日志和断点在 `results/tienkung3_stage1_10k/`。若要从相同配置的完整断点恢复，可设置 `STAGE7_RESUME_FROM=/path/to/last.pt`。如果目标运行目录已经有 `last.pt`，脚本优先恢复该文件。
+
+### Stage 7 评估
+
 完成标准 12,000 轮训练后，可用 `.venv/bin/python tools/evaluate_tienkung3_stage7.py` 在 68 条验证动作上选模，再在 115 条独立测试动作上评估。
 
 Training data includes Motion Data by [Bones Studio](https://bones.studio/). Use of the underlying dataset is subject to the [BONES Motion Capture Dataset License Agreement](https://bones.studio/info/seed-license).
