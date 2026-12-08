@@ -300,7 +300,18 @@ class Cover(Spotlight):
     def state_dict(self) -> dict:
         sd = super().state_dict()
         sd.update(share=self.share.clone(), peak=self.peak.clone(), cool=self.cool.clone(), on_t=self.on_t.clone())
+        sd["cover_history"] = (list(self.hist_t), [v.clone() for v in self.hist_l], list(self.hist_lib))
+        sd.update({k: getattr(self, k).cpu() for k in ("clip_unit", "group_unit", "unit_bins", "unit_w", "prior")})
+        sd["cover_unit_names"] = list(self.unit_names)
         return sd
+
+    def load_state_dict(self, sd: dict):
+        super().load_state_dict({k: v for k, v in sd.items() if k not in ("cover_history", "cover_unit_names")})
+        if "cover_unit_names" in sd:
+            self.unit_names = list(sd["cover_unit_names"])
+        if "cover_history" in sd:
+            t, losses, lib = sd["cover_history"]
+            self.hist_t, self.hist_l, self.hist_lib = list(t), [v.cpu() for v in losses], list(lib)
 
     def dump(self, path: str, names: list[str]):
         super().dump(path, names)

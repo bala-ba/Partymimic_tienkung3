@@ -18,6 +18,7 @@ from .rotations import axis_angle_to_mat, mm3, mv3, quat_to_mat
 class Kinematics:
     def __init__(self, robot: RobotSpec, device: str):
         m = mujoco.MjModel.from_xml_path(robot.mjcf_path)
+        self.robot = robot
         self.device = device
         tracked = robot.tracked_bodies
         jname_to_idx = {n: i for i, n in enumerate(robot.joint_names)}

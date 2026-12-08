@@ -38,7 +38,6 @@ def obs_scale(J: int, interface: str = "joint", obs_err: str = "none") -> torch.
     )
 
 
-CONTACT_Z = 0.045  # ankle-roll link origin height below which a foot counts as in contact (as in tools/eval_metrics.py)
 MAX_STEP_REWARD = (4 * 1.0 + 2 * 0.5) * CONTROL_DT
 
 
@@ -111,10 +110,10 @@ class MDP:
             self.critic_extra += terrain.SCAN_DIM - terrain.XI_DIM
         self.obs_noise = obs_noise(sensing, J, self.interface, self.obs_err).to(dev)
         self.obs_scale = obs_scale(J, self.interface, self.obs_err).to(dev)
-        self.wrists = [j for j, i in enumerate(kin.tracked_idx) if "_wrist_" in kin.body_names[i]]
-        assert cfg.w_wrist == 0 or len(self.wrists) == 2, self.wrists
-        # InstantTrack contact reward (training only): tracked-body indices of the feet, set by the trainer
-        self.feet: list[int] = []
+        robot = kin.robot
+        self.wrists = [robot.tracked_bodies.index(n) for n in robot.wrists]
+        self.feet = [robot.tracked_bodies.index(n) for n in robot.feet]
+        self.contact_height = robot.contact_height
 
     # ---------------- observation ----------------
     def obs(self, S, a_prev, xi, f) -> torch.Tensor:
@@ -149,8 +148,8 @@ class MDP:
         """Per-step reward (already multiplied by dt) comparing S with reference frame f.
 
         ``w_contact`` > 0 adds the InstantTrack contact term: a smooth foot-contact indicator (ankle-roll
-        origin below 4.5 cm) matched to the reference's contact state, plus low horizontal foot speed while
-        the reference foot is down. Evaluation keeps ``w_contact = 0``, i.e. the paper's reward."""
+        origin below the robot-specific threshold) matched to the reference contact state, plus low horizontal
+        foot speed while the reference foot is down. Evaluation keeps ``w_contact = 0``, i.e. the paper's reward."""
         c, m = self.cfg, self.motion
         p, R, v, w, q, qd = S
         bp, bR, bv, bw = self.kin.forward(p, R, v, w, q, qd)
@@ -188,9 +187,9 @@ class MDP:
             fz, rz = bp[..., self.feet, 2], mbp[..., self.feet, 2]
             if terrain.enabled:  # foot height above the terrain under it
                 fz = fz - terrain.top(m.terrain_boxes[m.clip_id[f]], bp[..., self.feet, 0], bp[..., self.feet, 1])
-            c_sim = torch.sigmoid((CONTACT_Z - fz) / 0.005)
-            rc = getattr(m, "ref_contact", None)  # MotionLib.set_ref_contact (set by the trainer), else the fixed 4.5 cm
-            c_ref = rc[f] if rc is not None else (rz < CONTACT_Z).float()
+            c_sim = torch.sigmoid((self.contact_height - fz) / 0.005)
+            rc = getattr(m, "ref_contact", None)  # MotionLib.set_ref_contact, else the robot threshold
+            c_ref = rc[f] if rc is not None else (rz < self.contact_height).float()
             slip = (bv[..., self.feet, :2] ** 2).sum(-1)
             r_contact = (1 - (c_sim - c_ref) ** 2) + c_ref * torch.exp(-slip / 0.3**2)
             r = r + w_contact * r_contact.mean(-1) * CONTROL_DT

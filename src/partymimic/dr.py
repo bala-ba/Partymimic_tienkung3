@@ -34,8 +34,8 @@ class DomainRandCfg:
     """Regex of the robot geoms that get it (None: every robot geom). Robot geoms win over the
     ground either by MuJoCo's max-of-pair rule (ground at the bottom of the range) or by priority."""
     joint_offset: dict[str, float] = field(default_factory=lambda: {".*": 0.01})
-    """Joint regex -> half-range (rad) of the encoder offset, per episode: the policy reads q + bias and
-    the PD target moves by -bias, as on a robot whose encoder zero is off."""
+    """Joint regex -> half-range (rad) of the encoder offset, per episode: the policy reads q - offset and
+    the PD target moves by +offset, as on a robot whose encoder zero is off."""
     com_mass_range: tuple[float, float] | None = None
     """None: ``com_body`` CoM offset once per env. Otherwise ``com_body`` is randomized per episode by
     pseudo-inertia: mass scale in this range and CoM shift in ``RobotSpec.com_range``."""
@@ -66,6 +66,10 @@ class DomainRandCfg:
     reset_joint_pos: float = 0.1
     reset_joint_vel: float = 0.0
     """Half-ranges of the offsets from the reference state at episode start."""
+    com_body: str | None = None
+    """CoM target for this DR profile. Unspecified profiles use the RobotSpec default."""
+    startup_body_mass_range: tuple[float, float] | None = None
+    """Uniform density multiplier per positive-mass robot body and world, sampled once at startup."""
 
 
 def _match(patterns: dict[str, float], names, default: float = 0.0) -> list[float]:
@@ -102,7 +106,7 @@ class XiLayout:
         self.link_bodies: list[str] = []
         if c.link_mass_range is not None:
             m = mujoco.MjModel.from_xml_path(robot.mjcf_path)
-            excl = (robot.com_body, *c.link_mass_exclude)
+            excl = (c.com_body or robot.com_body, *c.link_mass_exclude)
             self.link_bodies = [m.body(b).name for b in range(1, m.nbody)
                                 if not any(re.fullmatch(p, m.body(b).name) for p in excl)]  # fmt: skip
             add("link_mass", [sum(c.link_mass_range) / 2] * len(self.link_bodies),
@@ -120,6 +124,14 @@ class XiLayout:
             add("armature", [sum(c.armature_range) / 2] * J, [(c.armature_range[1] - c.armature_range[0]) / 2] * J)
         if c.damping_range is not None:
             add("damping", [sum(c.damping_range) / 2] * J, [(c.damping_range[1] - c.damping_range[0]) / 2] * J)
+        if c.startup_body_mass_range is not None:
+            lo, hi = c.startup_body_mass_range
+            if not 0 < lo <= hi or not math.isfinite(hi):
+                raise ValueError("startup_body_mass_range requires finite positive ordered bounds")
+            if c.link_mass_range is not None or c.com_mass_range is not None:
+                raise ValueError("episode mass randomization would overwrite startup body masses")
+            n = len(robot.mass_body_names)
+            add("body_mass_scale", [(lo + hi) / 2] * n, [(hi - lo) / 2] * n)
         if s.imu is not None:
             add("imu_tilt", [0.0, 0.0], [max(s.imu.tilt, 1e-6)] * 2)
             add("gyro_bias", [0.0] * 3, [max(s.imu.gyro_bias, 1e-6)] * 3)
@@ -130,7 +142,7 @@ class XiLayout:
             add("terrain", [0.0] * terrain.XI_DIM, [1.0] * terrain.XI_DIM)
         self.dim = len(centers)
         self.center = torch.tensor(centers, device=device)
-        self.scale = torch.tensor(scales, device=device)
+        self.scale = torch.tensor(scales, device=device).clamp_min(1e-6)
 
     def normalize(self, xi: torch.Tensor) -> torch.Tensor:
         return (xi - self.center) / self.scale
@@ -152,7 +164,8 @@ class DomainRandomizer:
         c, sim, ent = self.cfg, env.sim, env.robot
         dev = env.device
         self.J = robot.num_joints
-        self.com_body_id = ent.indexing.body_ids[ent.find_bodies(robot.com_body)[0][0]]
+        com_body = c.com_body or robot.com_body
+        self.com_body_id = ent.indexing.body_ids[ent.find_bodies(com_body)[0][0]]
         self.joint_offset_half = torch.tensor(_match(c.joint_offset, robot.joint_names), device=dev)
         geom_names = ent.geom_names
         self.friction_geoms = (ent.indexing.geom_ids if c.friction_geoms is None else
@@ -166,7 +179,7 @@ class DomainRandomizer:
         self._terms: list[tuple] = []
         if c.com_mass_range is not None:
             (t1, t2, t3) = robot.com_range
-            cfg = SceneEntityCfg("robot", body_names=(robot.com_body,))
+            cfg = SceneEntityCfg("robot", body_names=(com_body,))
             alpha = (math.log(c.com_mass_range[0]) / 2, math.log(c.com_mass_range[1]) / 2)
             self._terms.append((dr.pseudo_inertia, cfg, dict(alpha_range=alpha, t1_range=t1, t2_range=t2, t3_range=t3)))
         if c.link_mass_range is not None:
@@ -177,26 +190,34 @@ class DomainRandomizer:
         for act_ids, kp, kd in c.pd_gain_scale:
             cfg = SceneEntityCfg("robot", actuator_ids=list(act_ids))
             self._terms.append((dr.pd_gains, cfg, dict(kp_range=kp, kd_range=kd, operation="scale")))
-        if c.armature_range is not None:
-            cfg = SceneEntityCfg("robot", joint_names=(".*",))
-            self._terms.append((dr.joint_armature, cfg, dict(ranges=c.armature_range, operation="scale", shared_random=False)))
-        if c.damping_range is not None:
-            cfg = SceneEntityCfg("robot", joint_names=(".*",))
-            self._terms.append((dr.joint_damping, cfg, dict(ranges=c.damping_range, operation="scale", shared_random=False)))
         fields = {"geom_friction"}
+        if c.startup_body_mass_range is not None:
+            self.mass_body_ids = ent.indexing.body_ids[[ent.body_names.index(n) for n in robot.mass_body_names]]
+            fields.update(dr.body_mass.model_fields)
+            fields.add("body_inertia")
+        self.scale_fields = []
+        for name in ("armature", "damping"):
+            bounds = getattr(c, name + "_range")
+            if bounds is not None:
+                field = "dof_" + name
+                fields.update(getattr(dr, "joint_" + name).model_fields)
+                self.scale_fields.append((name, field, bounds))
         if c.com_mass_range is None and not eval_mode:
-            fields.add("body_ipos")
+            fields.update(dr.body_com_offset.model_fields)
         if c.wrist_payload > 0:
-            wn = [n for n in robot.tracked_bodies if "_wrist_" in n]
-            wn = [next(n for n in wn if n.startswith(s)) for s in ("left", "right")]
+            wn = robot.wrists
             self.wrist_body_ids = ent.indexing.body_ids[[ent.body_names.index(n) for n in wn]]
-            fields.add("body_mass")
+            fields.update(dr.body_mass.model_fields)
         if c.solref_geoms is not None:
+            if self.solref_geoms.numel() == 0:
+                raise ValueError(f"no geoms match solref selector {c.solref_geoms!r}")
             fields.add("geom_solref")
         for func, cfg, _ in self._terms:
             cfg.resolve(env.scene)
             fields.update(func.model_fields)
         self.recompute = max((func.recompute for func, _, _ in self._terms), default=RecomputeLevel.none)
+        if c.armature_range is not None:
+            self.recompute = max(self.recompute, RecomputeLevel.set_const_0)
         sim.expand_model_fields(tuple(sorted(fields)))
 
     # ------------------------------------------------------------------ once per env
@@ -220,36 +241,72 @@ class DomainRandomizer:
             xi[:, self.layout.slices["solref"]] = sim.get_default_field("geom_solref")[self.solref_geoms[0]]
         if "qd_tau_scale" in self.layout.slices:
             xi[:, self.layout.slices["qd_tau_scale"]] = 1.0
+        if c.startup_body_mass_range is not None:
+            bodies = self.mass_body_ids
+            scale = self.layout.get(xi, "body_mass_scale")
+            if self.eval_mode:
+                scale.fill_(1.0)
+            else:
+                scale.uniform_(*c.startup_body_mass_range)
+            # At fixed geometry all three principal moments about the CoM scale with density.
+            sim.model.body_mass[:, bodies] = sim.get_default_field("body_mass")[bodies] * scale
+            sim.model.body_inertia[:, bodies] = sim.get_default_field("body_inertia")[bodies] * scale[..., None]
         if "payload" in self.layout.slices:
             kg = torch.zeros(N, 2, device=dev)
             if not self.eval_mode:
                 kg = torch.rand(N, 2, device=dev) * c.wrist_payload * (torch.rand(N, 1, device=dev) >= c.payload_p0)
             xi[:, self.layout.slices["payload"]] = kg
             b = self.wrist_body_ids
-            sim.model.body_mass[:, b] = sim.get_default_field("body_mass")[b] + kg
+            wrist_mass = (sim.model.body_mass[:, b] if c.startup_body_mass_range is not None
+                          else sim.get_default_field("body_mass")[b])
+            sim.model.body_mass[:, b] = wrist_mass + kg
+        if (c.startup_body_mass_range is not None or "payload" in self.layout.slices
+                or (c.com_mass_range is None and not self.eval_mode)):
             sim.recompute_constants(RecomputeLevel.set_const)
 
     # ------------------------------------------------------------------ per episode
+    def _episode_fields(self, xi, ids, mask=None):
+        """Write indexed worlds at reset, or select worlds with a fixed-size CUDA-graph mask."""
+        c, sim = self.cfg, self.env.sim
+        rows = slice(None) if ids is None else ids
+        worlds = rows if ids is None else ids[:, None]
+        n = len(xi) if ids is None else len(ids)
+
+        def uniform(width, lo, hi):
+            return torch.empty(n, width, device=xi.device).uniform_(lo, hi)
+
+        def choose(value, old):
+            return value if mask is None else torch.where(mask[:, None], value, old)
+
+        sl = self.layout.slices["joint_offset"]
+        xi[rows, sl] = choose(uniform(self.J, -1, 1) * self.joint_offset_half, xi[rows, sl])
+        if c.solref_geoms is not None:
+            sl = self.layout.slices["solref"]
+            params = torch.cat((uniform(1, *c.solref_timeconst), uniform(1, *c.solref_dampratio)), 1)
+            params = choose(params, xi[rows, sl])
+            xi[rows, sl] = params
+            sim.model.geom_solref[worlds, self.solref_geoms] = params[:, None, :]
+        for name, field, bounds in self.scale_fields:
+            sl = self.layout.slices[name]
+            default = sim.get_default_field(field)[self.dof_ids]
+            scale = choose(uniform(self.J, *bounds), xi[rows, sl])
+            value = default * scale
+            getattr(sim.model, field)[worlds, self.dof_ids] = value
+            xi[rows, sl] = torch.where(default > 0, scale, 1.0)
+
     def reset_masked(self, xi: torch.Tensor, mask: torch.Tensor):
-        """reset() of the worlds where mask is true (joint offsets only; TrackingSim.reset_masked checks the config)."""
         if self.eval_mode:
             return
-        sl = self.layout.slices["joint_offset"]
-        new = (2 * torch.rand(xi.shape[0], self.J, device=xi.device) - 1) * self.joint_offset_half
-        xi[:, sl] = torch.where(mask.unsqueeze(-1), new, xi[:, sl])
+        self._episode_fields(xi, None, mask)
+        if self.recompute > RecomputeLevel.none:
+            self.env.sim.recompute_constants(self.recompute)
 
     def reset(self, xi: torch.Tensor, env_ids: torch.Tensor):
         if self.eval_mode:
             return
         c, sim, env, L = self.cfg, self.env.sim, self.env, self.layout
         n, dev = len(env_ids), env.device
-        xi[env_ids, L.slices["joint_offset"]] = (2 * torch.rand(n, self.J, device=dev) - 1) * self.joint_offset_half
-        if c.solref_geoms is not None:
-            tc = torch.empty(n, 1, device=dev).uniform_(*c.solref_timeconst)
-            dr_ = torch.empty(n, 1, device=dev).uniform_(*c.solref_dampratio)
-            sim.model.geom_solref[env_ids[:, None], self.solref_geoms, 0] = tc
-            sim.model.geom_solref[env_ids[:, None], self.solref_geoms, 1] = dr_
-            xi[env_ids, L.slices["solref"]] = torch.cat((tc, dr_), -1)
+        self._episode_fields(xi, env_ids)
         for func, cfg, params in self._terms:
             func(env, env_ids, asset_cfg=cfg, **params)
         if self.recompute > RecomputeLevel.none:
@@ -269,11 +326,6 @@ class DomainRandomizer:
                 kp[:, act.target_ids] = act.stiffness[env_ids] / act.default_stiffness[env_ids]
                 kd[:, act.target_ids] = act.damping[env_ids] / act.default_damping[env_ids]
             xi[env_ids, L.slices["kp"]], xi[env_ids, L.slices["kd"]] = kp, kd
-        if c.armature_range is not None:
-            xi[env_ids, L.slices["armature"]] = sim.model.dof_armature[env_ids[:, None], self.dof_ids] / sim.get_default_field("dof_armature")[self.dof_ids]
-        if c.damping_range is not None:
-            default = sim.get_default_field("dof_damping")[self.dof_ids]
-            xi[env_ids, L.slices["damping"]] = torch.where(default > 0, sim.model.dof_damping[env_ids[:, None], self.dof_ids] / default.clamp(min=1e-9), 1.0)
         # sensing terms (they shape what the policy reads, so the world model and critic get them too)
         s = self.spec.sensing
         if s.imu is not None:

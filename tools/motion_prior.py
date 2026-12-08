@@ -37,6 +37,11 @@ SUPPORT = {
             "waist_yaw_link": 0.20},
 }  # fmt: skip
 SUPPORT["g1mj"] = SUPPORT["g1"]
+SUPPORT["tienkung3"] = {
+    "ankle_roll_l_link": 0.12, "ankle_roll_r_link": 0.12, "wrist_roll_l_link": 0.10,
+    "wrist_roll_r_link": 0.10, "knee_pitch_l_link": 0.12, "knee_pitch_r_link": 0.12,
+    "pelvis": 0.20, "waist_pitch_link": 0.20,
+}
 
 
 def seg_dist(p, a, b):
@@ -69,11 +74,17 @@ def clip_feats(m, d, ids, thr, pos, quat, q, fps):
     contact = bodies[:, :, 2] < thr
     air = ~contact.any(1)
     unsup = air & (np.abs(a[:, 2] + G) > G / 2)
-    zmp_out = np.zeros(T, bool)
-    for t in np.nonzero(contact.any(1) & (a[:, 2] + G > 2.0))[0]:
-        zmp = com[t, :2] - com[t, 2] * a[t, :2] / (a[t, 2] + G)
-        pts = bodies[t, contact[t], :2]
-        zmp_out[t] = min(seg_dist(zmp, pts[i], pts[j]) for i in range(len(pts)) for j in range(i, len(pts))) > 0.15
+    supported = contact.any(1) & (a[:, 2] + G > 2.0)
+    zmp = com[:, :2] - com[:, 2:3] * a[:, :2] / np.where(supported, a[:, 2] + G, 1.0)[:, None]
+    zmp_out = supported.copy()
+    for i in range(len(ids)):
+        for j in range(i, len(ids)):
+            valid = zmp_out & contact[:, i] & contact[:, j]
+            base = bodies[valid, i, :2]
+            delta = bodies[valid, j, :2] - base
+            offset = zmp[valid] - base
+            u = ((delta * offset).sum(1) / (delta * delta).sum(1).clip(1e-9)).clip(0, 1)
+            zmp_out[valid] = np.linalg.norm(offset - u[:, None] * delta, axis=1) > 0.15
     qd = np.sum(quat[1:] * quat[:-1], 1).clip(-1, 1)  # root angular speed from consecutive wxyz quaternions
     w = 2 * np.arccos(np.abs(qd)) / dt
     edge = slice(5, T - 5) if T > 20 else slice(None)  # the smoothing is unreliable at the ends
@@ -94,7 +105,7 @@ def main() -> None:
     d = mujoco.MjData(m)
     sup = SUPPORT[a.robot]
     ids, thr = [m.body(b).id for b in sup], np.array(list(sup.values()))
-    loader = load_npz if a.glob.endswith(".npz") else spec.load_motion
+    loader = spec.load_motion if a.robot == "tienkung3" or not a.glob.endswith(".npz") else load_npz
     files = sorted(Path(a.motion_dir).glob(a.glob))
     if not files:
         raise SystemExit(f"no {a.glob} in {a.motion_dir}")

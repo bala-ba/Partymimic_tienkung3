@@ -102,13 +102,28 @@ def _bin_ema(stat: torch.Tensor, bins: torch.Tensor, x: torch.Tensor, old: float
     return torch.where(cnt > 0, old * stat + (1 - old) * sums / cnt.clamp(min=1), stat)
 
 
+def _cap_clip_probs(probs, bin_clip, clip_counts, cap):
+    """Cap the total per clip, preserving relative bin weights within each clip.
+
+    Redistribute overflow across the remaining clip headroom. A previously empty clip splits its share evenly.
+    """
+    mass = torch.zeros_like(clip_counts).index_add_(0, bin_clip, probs)
+    retained = mass.clamp(max=cap)
+    room = cap - retained
+    excess = (mass - retained).sum()
+    target = retained + room * (excess / room.sum().clamp(min=1e-12))
+    within = torch.where(mass[bin_clip] > 0, probs / mass[bin_clip].clamp(min=1e-30),
+                         clip_counts[bin_clip].reciprocal())
+    return within * target[bin_clip]
+
+
 class TrackingSim:
     """Batched motion-tracking simulator for the robot of ``robot``."""
 
     def __init__(self, sim_cfg: SimulationCfg, num_envs: int, robot: RobotSpec, motion: MotionLib, mdp: MDP,
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, div_k: int = 0,
-                 div_tau: float = 0.5):  # fmt: skip
+                 div_tau: float = 0.5, reset_clip_cap: float = 0.0):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -172,6 +187,11 @@ class TrackingSim:
         self.bin_w_avg = torch.full((motion.num_bins,), 1.0 / motion.num_bins, device=dev)
         # InstantTrack: share of resets sent one bin before recent failure points (per-bin termination rate)
         self.fail_reset = fail_reset
+        self.reset_clip_cap = reset_clip_cap
+        if reset_clip_cap:
+            if not 1.0 / len(motion.names) <= reset_clip_cap <= 1.0:
+                raise ValueError("reset_clip_cap must allow unit total probability across all clips")
+            self.clip_bin_counts = torch.bincount(motion.bin_clip, minlength=len(motion.names)).float()
         # train.py --reset_alloc lp: an alloc.Allocator's share (alloc_lambda) is mixed into the reset distribution; with
         # alloc set but alloc_lambda 0 it only records the reset shares (--start_alloc)
         self.alloc, self.alloc_lambda = None, 0.0
@@ -231,6 +251,8 @@ class TrackingSim:
             probs = (1 - self.fail_reset) * probs + self.fail_reset * torch.where(fail.sum() > 0, fail, probs)
         if self.alloc is not None and self.alloc_lambda > 0 and self.alloc_last:
             probs = (1 - self.alloc_lambda) * probs + self.alloc_lambda * self.alloc.bin_probs()
+        if self.reset_clip_cap:
+            probs = _cap_clip_probs(probs, m.bin_clip, self.clip_bin_counts, self.reset_clip_cap)
         if self.alloc is not None:
             self.alloc.record_mixed(probs)
         bins = torch.multinomial(probs, n, replacement=True)
@@ -239,7 +261,8 @@ class TrackingSim:
         end = torch.minimum(start + 50, clip_end)  # keep >= 1 step before the clip end
         f = start + (torch.rand(n, device=self.device) * (end - start).float()).long()
         # a clip's last bin can hold only its last frame (start == clip_end)
-        return torch.minimum(f, clip_end - 1), bins
+        f = torch.minimum(f, clip_end - 1)
+        return f, m.frame_bin[f]
 
     def reset(self, env_ids: torch.Tensor, frames: torch.Tensor | None = None):
         if len(env_ids) == 0:
@@ -271,6 +294,7 @@ class TrackingSim:
         self.robot.write_joint_position_to_sim(q, env_ids=env_ids)
         self.robot.write_joint_velocity_to_sim(qd, env_ids=env_ids)
         self.robot.set_joint_position_target(q, env_ids=env_ids)
+        self.prev_target[env_ids] = q
         self.f[env_ids] = frames
         self.ep_step.index_fill_(0, env_ids, 0)  # index_fill_: no host sync (see _dev_scalar)
         self.a_prev.index_fill_(0, env_ids, 0.0)
@@ -291,7 +315,7 @@ class TrackingSim:
         worlds, so the random stream differs from reset()). Only the configuration used here is supported: no pushes,
         no sensing state, no per-episode mjlab randomization terms, no actuator delays."""
         assert not self.eval_mode and not self.pipe.stateful and not self.push_enabled
-        assert not self.randomizer._terms and self.spec.dr.solref_geoms is None and self.spec.dr.com_mass_range is None
+        assert not self.randomizer._terms
         N, dev, m, c = self.N, self.device, self.motion, self.spec.dr
         d = mask
         d1 = d.unsqueeze(-1)
@@ -333,6 +357,7 @@ class TrackingSim:
         qpos[:, idx.joint_q_adr] = torch.where(d1, q, qpos[:, idx.joint_q_adr])
         qvel[:, idx.joint_v_adr] = torch.where(d1, qd, qvel[:, idx.joint_v_adr])
         ed.joint_pos_target.copy_(torch.where(d1, q, ed.joint_pos_target))
+        self.prev_target.copy_(torch.where(d1, q, self.prev_target))
         self.f.copy_(torch.where(d, frames, self.f))
         self.ep_step.masked_fill_(d, 0)
         self.a_prev.masked_fill_(d1, 0.0)
@@ -372,7 +397,7 @@ class TrackingSim:
         G = self.ep_disc_ret + boot
         self.bin_G.copy_(_bin_ema_w(self.bin_G, self.start_bin, G, dw, 0.8))
         if self.fail_reset > 0:
-            fb = self.motion.frame_bin[f.clamp(max=self.motion.num_frames - 1)]
+            fb = self.motion.frame_bin[self.f]  # post-step frame used by termination, before reset
             bf = torch.where(done.any(), self.bin_fail * 0.999, self.bin_fail)
             self.bin_fail.copy_(_bin_ema_w(bf, fb, term.float(), dw, 0.9))
         out["n_done"] = dw.sum()
@@ -472,10 +497,10 @@ class TrackingSim:
                 gyro, accel = self._imu_site() if self.spec.sensing.imu is not None else (None, None)
                 self._obs_state = self.pipe.filter_update(self._obs_state, self.robot.data.joint_vel, gyro, accel, self.xi,
                                                           PHYSICS_DT, noise=self.randomize)  # fmt: skip
-        if lagged:
-            self.prev_target.copy_(target)
+        self.prev_target.copy_(target)
         S1 = self.state()
-        f1 = f + 1
+        clip_end = self.motion.clip_end[self.motion.clip_id[f]]
+        f1 = torch.minimum(f + 1, clip_end)
         r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True)
         term = self.mdp.termination(S1, f1)
         s, s1 = flatten_state(S), flatten_state(S1)
@@ -484,7 +509,6 @@ class TrackingSim:
         r = torch.where(bad, 0.0, r)
         s1 = torch.where(bad.unsqueeze(-1), s, s1)
         term = term | bad
-        clip_end = self.motion.clip_end[self.motion.clip_id[f]]
         timeout = (f1 >= clip_end) | (ep_step + 1 >= self.max_episode_steps)
         done = term | timeout
         out = {
@@ -516,7 +540,7 @@ class TrackingSim:
             self.bin_G.copy_(_bin_ema(self.bin_G, b, G, 0.8))
             if self.fail_reset > 0:
                 # termination rate of the bin where each episode ended (decays toward 0 as bins are mastered)
-                fb = self.motion.frame_bin[f[ids].clamp(max=self.motion.num_frames - 1)]
+                fb = self.motion.frame_bin[self.f[ids]]
                 self.bin_fail.mul_(0.999)  # bins no episode ends in any more fade out
                 self.bin_fail.copy_(_bin_ema(self.bin_fail, fb, term[ids].float(), 0.9))
         if len(ids) > 0:

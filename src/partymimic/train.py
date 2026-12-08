@@ -16,7 +16,12 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 ON = argparse.BooleanOptionalAction
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--robot", type=str, default="g1mj", help="robot package under partymimic/ (g1mj, rp1, g1)")
+parser.add_argument("--robot", type=str, default="g1mj", help="robot package under partymimic/")
+parser.add_argument("--dr_profile", choices=("base", "extended"), default="base",
+                    help="DR setup for a new run. --resume restores the saved setup when present.")
+parser.add_argument("--startup_body_mass_range", nargs=2, type=float, metavar=("LOW", "HIGH"),
+                    help="uniform per-rigid-body density multipliers sampled at simulator startup")
+parser.add_argument("--init_policy", help="initialize only the deployed policy when the simulator context changes")
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
 parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "run"))
 parser.add_argument("--seed", type=int, default=0)
@@ -81,6 +86,8 @@ parser.add_argument("--div_k", type=int, default=24,
                     help="reset sampling: the uniform share by motion diversity, k-means clusters of the bins' motion "
                          "features with mass ~ (bins in the cluster)^--div_tau (0 = by duration)")
 parser.add_argument("--div_tau", type=float, default=0.0)
+parser.add_argument("--reset_clip_cap", type=float, default=0.0,
+                    help="upper bound on the final reset probability of a single clip (0 disables the bound)")
 # ---- adaptive clip allocation (off by default)
 parser.add_argument("--reset_alloc", type=str, default="none", choices=("none", "lp"),
                     help="lp: a share --alloc_lambda of the reset distribution follows the cluster allocation of spot.Cover "
@@ -196,7 +203,7 @@ if args.kp_skip is None:
 if args.kp_aux is None:
     args.kp_aux = 1.0 if args.interface == "sparse5" else 0.0
 assert args.interface == "sparse5" or not (args.kp_skip or args.kp_aux > 0), "--kp_skip / --kp_aux: --interface sparse5 only"
-assert not (args.resume and args.init), "--resume or --init"
+assert sum(bool(v) for v in (args.resume, args.init, args.init_policy)) <= 1, "choose one initialization mode"
 args.v_clip_raw = args.v_clip_raw and args.v_clip > 0  # --v_clip 0 turns both off
 
 import torch
@@ -214,7 +221,7 @@ from partymimic.networks import Critic, Policy, WorldModel, check_pruned, policy
 from partymimic.mirror import Mirror
 from partymimic.objective import actor_objective
 from partymimic.mdp import flatten_state
-from partymimic.robot import get_robot
+from partymimic.robot import training_robot
 from partymimic.sensing import ObsPipeline
 import partymimic.terrain as terrain
 
@@ -228,12 +235,16 @@ networks.AMP_DTYPE = torch.bfloat16 if args.amp == "bf16" else None
 dev = "cuda:0"
 ldev = "cuda:1" if args.pipeline else dev  # the policy learner's GPU
 os.makedirs(args.log_dir, exist_ok=True)
+if args.resume:
+    ck = torch.load(args.resume, map_location=dev, weights_only=False)
+    saved = ck["args"]
+    if "resolved_dr" in saved:
+        args.resolved_dr = saved["resolved_dr"]
+        args.dr_profile = saved["dr_profile"]
+        args.wrist_payload, args.payload_p0 = saved["wrist_payload"], saved["payload_p0"]
+robot = training_robot(args.robot, vars(args))
+args.resolved_dr = {**dataclasses.asdict(robot.dr), "com_body": robot.com_body}
 json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
-
-robot = get_robot(args.robot)
-if args.wrist_payload > 0:
-    robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, wrist_payload=args.wrist_payload,
-                                                              payload_p0=args.payload_p0))
 J = robot.num_joints
 kin = Kinematics(robot, dev)
 if args.terrain and not os.path.exists(os.path.join(args.motion_dir or robot.motion_dir, "terrain.json")):
@@ -358,7 +369,6 @@ RESUME_CTRL = None  # --resume: the control state of last.pt, applied once the o
 if args.resume:
     # needs the full training state: last.pt. "pi" is the Polyak average with --pi_ema (what evaluation uses), so the
     # live policy comes from "pi_live" and the average from "pi_avg"
-    ck = torch.load(args.resume, map_location=dev, weights_only=False)
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
     check_pruned(ck.get("args", {}), what=args.resume)
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
@@ -378,6 +388,17 @@ if args.resume:
     else:
         print(f"--resume: no control state in {args.resume}; LR trigger and reset statistics restart", flush=True)
     # a warm restart either way: the replay buffer, simulator state and random streams are not saved
+    del ck
+elif args.init_policy:
+    ck = torch.load(args.init_policy, map_location=dev, weights_only=False)
+    if ck["args"]["robot"] != args.robot:
+        raise ValueError("policy initialization requires the same robot and joint order")
+    pi.load_state_dict(ck["pi"])
+    pi_l.load_state_dict(ck["pi"])
+    if pi_avg is not None:
+        pi_avg.module.load_state_dict(ck["pi"])
+        pi_avg.n_averaged.fill_(1)
+    print(f"--init_policy: {args.init_policy} (iteration {ck['iteration']})", flush=True)
     del ck
 elif args.init:
     ck = torch.load(args.init, map_location=dev, weights_only=False)
@@ -412,11 +433,7 @@ def _wm_rollout(s, a, a_prev, xi):
     return tuple(torch.stack([P[i] for P in preds], 1) for i in range(6))  # (B, k, ...)
 
 
-_FEET = ("left_ankle_roll_link", "right_ankle_roll_link")
-FEET = [robot.tracked_bodies.index(b) for b in _FEET] if all(b in robot.tracked_bodies for b in _FEET) else []
-mdp.feet = FEET
-assert args.contact_reward == 0 or FEET, "--contact_reward needs foot bodies (g1)"
-motion.set_ref_contact(FEET)
+motion.set_ref_contact(mdp.feet)
 
 
 def _wm_err(S_hat, s1, mask):
@@ -865,7 +882,7 @@ sim_cfg = make_sim(robot)
 mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(mdp.termination), torch.compile(mdp.obs)
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
-                  div_k=args.div_k, div_tau=args.div_tau)
+                  div_k=args.div_k, div_tau=args.div_tau, reset_clip_cap=args.reset_clip_cap)
 env.set_act_lag(*ACT_LAG)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}
 PROFILE = os.environ.get("PM_PROFILE") == "1"  # time the physics substep and the phases of an iteration
@@ -883,6 +900,8 @@ if PROFILE:
           f"(write_data_to_sim + sim.step + scene.update)", flush=True)
 if INIT_BINS is not None:  # --resume: the checkpoint's reset-sampler statistics (episodes already running keep their start)
     env.bin_G.copy_(INIT_BINS["bin_G"]), env.bin_fail.copy_(INIT_BINS["bin_fail"]), env.bin_w_avg.copy_(INIT_BINS["bin_w_avg"])
+    if env.div_p is not None and "div_p" in INIT_BINS:
+        env.div_p.copy_(INIT_BINS["div_p"])
 ALLOC = None
 if args.reset_alloc != "none" or args.start_alloc != "none":
     from partymimic.mdp import MAX_STEP_REWARD
@@ -1201,7 +1220,7 @@ if args.pipeline:
     PIPE.sync_actor(args.warmup_steps)
 log_path = os.path.join(args.log_dir, "train_log.csv")
 log_f = open(log_path, "a")
-if start_it == 0:
+if log_f.tell() == 0:
     log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr"
                 ",pi_lr,pi_mult,nonfinite" + (",wm_skip,v_skip" if args.wm_guard > 0 or args.v_guard > 0 else "")
                 + (",v_sat" if args.v_clip > 0 else "")
@@ -1211,8 +1230,7 @@ LOG_EXTRA = "pi_lr" in open(log_path).readline()  # lr = base LR; pi_lr = policy
 LOG_SKIP = "wm_skip" in open(log_path).readline()
 LOG_VSAT = "v_sat" in open(log_path).readline()
 LOG_ALLOC = "al_ent" in open(log_path).readline()
-# periodic checkpoints hold only the deployed policy (what the evaluators read) and are written by one background writer
-# (a failed write is re-raised in the training loop or at the end, at most 2 queued); last.pt is written at the end
+# Additional --ckpt_at milestones are policy-only. Periodic and final saves also refresh the resumable last.pt.
 CKPT_POOL, CKPT_PENDING = ThreadPoolExecutor(max_workers=1), []
 
 
@@ -1237,6 +1255,7 @@ DECAY_AT = [None]  # --lr_decay_ret: iteration of the trigger
 if RESUME_CTRL is not None:
     DECAY_AT[0] = RESUME_CTRL["decay_at"]
     print(f"--resume: LR trigger at {DECAY_AT[0]}", flush=True)
+    HOOK_AT.add(start_it)
 
 
 for it in range(start_it, args.iterations):
@@ -1347,7 +1366,7 @@ for it in range(start_it, args.iterations):
     if timed:
         next_ckpt_s += args.ckpt_minutes * 60
     final_ck = it + 1 == args.iterations or out_of_time
-    if not final_ck and ((it + 1) % args.ckpt_every == 0 or timed or it + 1 in CKPT_AT):
+    if not final_ck and (it + 1) % args.ckpt_every != 0 and not timed and it + 1 in CKPT_AT:
         sd = pi_avg.module.state_dict() if pi_avg is not None else pi_l.state_dict()
         small = {"pi": {k: v.detach().to("cpu", copy=True) for k, v in sd.items()}, "iteration": it + 1,
                  "wall_time": time.time() - t_start, "sim_steps": sim_steps, "args": vars(args),
@@ -1366,6 +1385,8 @@ for it in range(start_it, args.iterations):
                       "env_bins": {"bin_G": env.bin_G.cpu(), "bin_fail": env.bin_fail.cpu(), "bin_w_avg": env.bin_w_avg.cpu()}}  # fmt: skip
         if ALLOC is not None:
             ck["ctrl"]["alloc"] = ALLOC.state_dict()
+        if env.div_p is not None:
+            ck["ctrl"]["env_bins"]["div_p"] = env.div_p.cpu()
         last = os.path.join(args.log_dir, "last.pt")
         torch.save(ck, last + ".tmp")
         os.replace(last + ".tmp", last)

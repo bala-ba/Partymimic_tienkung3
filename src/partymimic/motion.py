@@ -34,16 +34,6 @@ SPARSE5_ERR = 4 * 3 + 4 * 3 + 3
 OBS_ERRS = ("none", "kp")
 
 
-def sparse5_bodies(tracked: tuple[str, ...]) -> list[int]:
-    """Tracked-body indices of pelvis, head, left / right wrist, left / right ankle. Neither robot has a head link: the
-    head is rigid on the torso (G1 torso_link, RP1 waist_yaw_link, whose mesh carries the head)."""
-    head = next(n for n in ("waist_yaw_link", "torso_link") if n in tracked)
-    wrist = [n for n in tracked if "_wrist_" in n]
-    names = [tracked[0], head, *(next(n for n in wrist if n.startswith(s)) for s in ("left", "right")),
-             "left_ankle_roll_link", "right_ankle_roll_link"]  # fmt: skip
-    return [tracked.index(n) for n in names]
-
-
 class MotionLib:
     def __init__(self, files: list[str], kin: Kinematics, device: str, load_motion: Callable[[str], MotionArrays]):
         self.device = device
@@ -55,14 +45,21 @@ class MotionLib:
             p, quat, j = (torch.tensor(x, dtype=torch.float32) for x in (p, quat, j))
             # resample to 50 Hz
             T_src = p.shape[0]
-            dur = (T_src - 1) / src_fps
-            n = int(np.floor(dur / CONTROL_DT)) + 1
-            t = torch.arange(n, dtype=torch.float32) * CONTROL_DT * src_fps
-            i0 = torch.clamp(t.floor().long(), max=T_src - 2)
-            a = (t - i0.float()).clamp(0, 1)
-            p = p[i0] * (1 - a[:, None]) + p[i0 + 1] * a[:, None]
-            j = j[i0] * (1 - a[:, None]) + j[i0 + 1] * a[:, None]
-            quat = quat_slerp(quat[i0], quat[i0 + 1], a)
+            if not np.isfinite(src_fps) or src_fps <= 0:
+                raise ValueError(f"{f}: invalid source fps {src_fps}")
+            n = T_src
+            if src_fps != 1 / CONTROL_DT:
+                intervals = (T_src - 1) * (1 / CONTROL_DT) / src_fps
+                n = int(np.floor(np.nextafter(intervals, np.inf))) + 1
+            if n < 2:
+                raise ValueError(f"{f}: clip must span at least one policy step")
+            if src_fps != 1 / CONTROL_DT:
+                t = torch.arange(n, dtype=torch.float64) * (src_fps * CONTROL_DT)
+                i0 = torch.clamp(t.floor().long(), max=T_src - 2)
+                a = (t - i0).clamp(0, 1).float()
+                p = torch.lerp(p[i0], p[i0 + 1], a[:, None])
+                j = torch.lerp(j[i0], j[i0 + 1], a[:, None])
+                quat = quat_slerp(quat[i0], quat[i0 + 1], a)
             ps.append(p), qs.append(quat), js.append(j)
             lens.append(n)
         self.clip_len = torch.tensor(lens, device=device)
@@ -148,9 +145,12 @@ class MotionLib:
 
     @staticmethod
     def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str) -> MotionLib:
-        files = sorted(glob.glob(os.path.join(path, robot.motion_glob)))
+        files = sorted(glob.glob(os.path.join(path, robot.motion_glob), recursive=True))
         if not files:  # humanoid_s0 motion library: npz clips of world body states, pelvis first
-            return MotionLib(sorted(glob.glob(os.path.join(path, "*.npz"))), kin, device, load_npz)
+            files = sorted(glob.glob(os.path.join(path, "*.npz")))
+            if not files:
+                raise FileNotFoundError(f"No reference clips in {path} for {robot.name}")
+            return MotionLib(files, kin, device, load_npz)
         return MotionLib(files, kin, device, robot.load_motion)
 
     def set_ref_contact(self, feet: list[int], margin: float = 0.015, vmax: float = 0.5, q: float = 0.05) -> None:
@@ -188,14 +188,15 @@ class MotionLib:
 
     interface = "joint"
     obs_err = "none"  # --obs_err: error block of the joint interface (mdp.obs_err_dim)
-    kp: list[int] | None = None  # sparse5 / --obs_err kp: tracked-body indices of the keypoints (sparse5_bodies)
+    kp: list[int] | None = None  # sparse5 / --obs_err kp: tracked-body indices for root, upper body, wrists, and ankles
 
     def set_interface(self, interface: str, tracked: tuple[str, ...], obs_err: str = "none") -> None:
         assert interface in INTERFACES, interface
         assert obs_err in OBS_ERRS and (obs_err == "none" or interface == "joint"), (interface, obs_err)
         self.interface, self.obs_err = interface, obs_err
         if interface == "sparse5" or obs_err == "kp":
-            self.kp = sparse5_bodies(tuple(tracked))
+            robot = self.kin.robot
+            self.kp = [tracked.index(n) for n in (tracked[0], robot.upper_body, *robot.wrists, *robot.feet)]
             if self.lazy_fk:
                 self.kp_p, self.kp_R = _LazyBodies(self, 0, self.kp), _LazyBodies(self, 1, self.kp)
             else:

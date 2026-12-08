@@ -50,7 +50,7 @@ _LOAD = None
 def _files(motion_dir: str, robot_name: str):
     """The library's clips and loader, as MotionLib.from_dir lists them."""
     spec = get_robot(robot_name)
-    files = sorted(glob.glob(os.path.join(motion_dir, spec.motion_glob)))
+    files = sorted(glob.glob(os.path.join(motion_dir, spec.motion_glob), recursive=True))
     if not files:
         return sorted(glob.glob(os.path.join(motion_dir, "*.npz"))), load_npz
     return files, spec.load_motion
@@ -66,8 +66,8 @@ def _init(robot_name: str, motion_dir: str):
     FLOOR = M.geom("scan_floor").id
     BOT = [g for g in range(M.ngeom) if g != FLOOR and (M.geom_contype[g] or M.geom_conaffinity[g])]
     BODY = {g: M.body(int(M.geom_bodyid[g])).name for g in BOT}
-    root, torso = spec.tracked_bodies[0], spec.tracked_bodies[7]
-    FOOT = [g for g in BOT if "ankle_roll" in BODY[g]]
+    root, torso = spec.tracked_bodies[0], spec.upper_body
+    FOOT = [g for g in BOT if BODY[g] in spec.feet]
     HAND = [g for g in BOT if "wrist" in BODY[g]]
     PELVIS = [g for g in BOT if BODY[g] == root]
     BACK = [g for g in BOT if BODY[g] in (root, torso) or "shoulder" in BODY[g]]

@@ -21,7 +21,7 @@ import sys
 import time
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--robot", type=str, default="g1", help="robot package under partymimic/ (g1)")
+parser.add_argument("--robot", type=str, default="g1", help="robot package under partymimic/")
 parser.add_argument("--run_dir", type=str, required=True)
 parser.add_argument("--watch", action="store_true")
 parser.add_argument("--ckpt", type=str, default=None, help="evaluate one checkpoint")
@@ -29,12 +29,17 @@ parser.add_argument("--record", type=str, default=None, help="save trajectories 
 parser.add_argument("--motion_dir", type=str, default=None, help="defaults to the robot's motion directory")
 parser.add_argument("--every", type=int, default=1, help="evaluate every n-th checkpoint")
 parser.add_argument("--dr_from", type=str, default=None, help="evaluate under this robot's training randomization ('self': own)")
+parser.add_argument("--dr_profile", choices=("base", "extended"), help="override the checkpoint DR profile for comparisons")
 parser.add_argument("--dr_parts", type=str, default="all", choices=["all", "dynamics", "sensing"],
                     help="with --dr_from: take only its simulator randomization or only its sensing")
 parser.add_argument("--repeats", type=int, default=1, help="rollouts per clip")
 parser.add_argument("--seed", type=int, default=0)
+parser.add_argument("--push_xy", type=float, default=0.0,
+                    help="once per second, add independent uniform root velocity kicks in world X and Y (m/s per axis)")
 parser.add_argument("--out", type=str, default=None, help="with --ckpt: write the full result (per-clip values too) here")
 args = parser.parse_args()
+if args.push_xy < 0:
+    parser.error("--push_xy must be nonnegative")
 
 import dataclasses
 import re
@@ -44,12 +49,12 @@ import torch
 
 import partymimic.networks as networks
 from partymimic.dr import XiLayout
-from partymimic.env import TrackingSim, make_sim
+from partymimic.env import CONTROL_DT, TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
 from partymimic.mdp import MAX_STEP_REWARD, MDP
 from partymimic.motion import MotionLib
 from partymimic.networks import Policy, policy_kwargs
-from partymimic.robot import RobotSpec, get_robot
+from partymimic.robot import RobotSpec, get_robot, training_robot
 import partymimic.terrain as terrain
 
 
@@ -79,14 +84,24 @@ def transfer_dr(target: RobotSpec, source: RobotSpec, parts: str = "all") -> Rob
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.manual_seed(args.seed)
 dev = "cuda:0"
+_args_json = os.path.join(args.run_dir, "args.json")
+_run_args = (torch.load(args.ckpt, map_location="cpu", weights_only=False)["args"] if args.ckpt else
+             json.load(open(_args_json)) if os.path.exists(_args_json) else {})
 robot = get_robot(args.robot)
+eval_lag = (0, 0)
 if args.dr_from:
-    robot = transfer_dr(robot, robot if args.dr_from == "self" else get_robot(args.dr_from), args.dr_parts)
-    print("pd_gain_scale on this robot:", robot.dr.pd_gain_scale)
+    if args.dr_from == "self":
+        options = dict(_run_args)
+        if args.dr_profile is not None:
+            options.pop("resolved_dr", None)
+            options["dr_profile"] = args.dr_profile
+        if args.dr_parts != "sensing":
+            robot = training_robot(args.robot, options)
+            eval_lag = tuple(map(int, options.get("act_lag", "0,0").split(",")))
+    else:
+        robot = transfer_dr(robot, get_robot(args.dr_from), args.dr_parts)
 kin = Kinematics(robot, dev)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
-_args_json = os.path.join(os.path.dirname(args.ckpt) if args.ckpt else args.run_dir, "args.json")
-_run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
 motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies, _run_args.get("obs_err") or "none")
 terrain.enabled = bool(_run_args.get("terrain"))
 if terrain.enabled:
@@ -112,9 +127,13 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     env.done_eval[:] = False
     env.failed_eval[:] = False
     env.reset(ids, motion.clip_start[clip_of].clone())
-    clip_end = motion.clip_end[clip_of]
     ret = torch.zeros(N, device=dev)
     steps = torch.zeros(N, device=dev)
+    body_sq = torch.zeros_like(steps)
+    root_sq = torch.zeros_like(steps)
+    push_rng = torch.Generator(device=dev).manual_seed(args.seed + 8761)
+    n_push = torch.zeros(N, dtype=torch.long, device=dev)
+    tick = 0
     hist = None
     traj = {"root_p": [], "root_quat": [], "q": [], "f": [], "alive": []}
     while not bool(env.done_eval.all()):
@@ -130,8 +149,20 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
             traj["q"].append(S[4].cpu()), traj["f"].append(env.f.cpu()), traj["alive"].append(alive.cpu())
         out = env.step(a)
         ret += torch.where(alive, out["r"], 0.0)
+        body_sq += torch.where(alive, out["terms"]["e_body_pos"], 0.0)
+        root_sq += torch.where(alive, out["terms"]["e_root_pos"], 0.0)
         steps += alive.float()
-        env.f = torch.minimum(env.f, clip_end - 1)  # finished clips keep stepping; keep f+1 in range
+        tick += 1
+        if args.push_xy and tick % round(1 / CONTROL_DT) == 0:
+            active = (~env.done_eval).nonzero().flatten()
+            # Draw for all worlds so the same clip/seed receives the same kick even if another clip falls early.
+            kick = torch.empty(N, 2, device=dev).uniform_(-args.push_xy, args.push_xy, generator=push_rng)
+            if len(active):
+                _, _, v, w, _, _ = env.state()
+                vel = torch.cat((v[active], w[active]), -1)
+                vel[:, :2] += kick[active]
+                env.robot.write_root_link_velocity_to_sim(vel, env_ids=active)
+                n_push[active] += 1
     clip_len = motion.clip_len[clip_of]
     norm = ret / ((clip_len - 1).float() * MAX_STEP_REWARD)
     norm_c = norm.view(args.repeats, C).mean(0)
@@ -140,14 +171,22 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         "norm_return": norm.mean().item(),
         "norm_return_framew": (ret.sum() / ((clip_len - 1).sum() * MAX_STEP_REWARD)).item(),
         "n_failed": int(env.failed_eval.sum().item()),
+        "rollouts_per_clip": args.repeats,
+        "per_clip_failures": dict(zip(motion.names, env.failed_eval.view(args.repeats, C).sum(0).tolist())),
         "fail_rate": env.failed_eval.float().mean().item(),
         "failed": [motion.names[i] for i in (fail_c > 0).nonzero().flatten().tolist()],
         "per_clip": {motion.names[i]: round(norm_c[i].item(), 4) for i in range(C)},
+        "per_clip_body_rmse_m": dict(zip(motion.names, (body_sq.view(args.repeats, C).sum(0) /
+                                             steps.view(args.repeats, C).sum(0)).sqrt().tolist())),
+        "per_clip_root_rmse_m": dict(zip(motion.names, (root_sq.view(args.repeats, C).sum(0) /
+                                             steps.view(args.repeats, C).sum(0)).sqrt().tolist())),
         "per_clip_fail_rate": {motion.names[i]: round(fail_c[i].item(), 3) for i in range(C) if fail_c[i] > 0},
         # share of the clip played before the termination (1 if it never terminated)
         "per_clip_progress": dict(zip(motion.names, (steps / (clip_len - 1).float()).clamp(max=1).view(args.repeats, C)
                                       .mean(0).round(decimals=3).tolist())),
     }
+    if args.push_xy:
+        res.update(push_xy_m_s=args.push_xy, pushes=int(n_push.sum()), episodes_pushed=int((n_push > 0).sum()))
     if record:
         np.savez_compressed(record, names=np.array(motion.names), **{k: torch.stack(v).numpy() for k, v in traj.items()},
                             ref_root_p=motion.root_p.cpu().numpy(), ref_root_R=motion.root_R.cpu().numpy(), ref_q=motion.q.cpu().numpy(),
@@ -157,13 +196,14 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
 
 sim_cfg = make_sim(robot)
 env = TrackingSim(sim_cfg, N, robot, motion, mdp, dev, eval_mode=True, randomize=args.dr_from is not None)
+env.set_act_lag(*eval_lag)
 if args.ckpt:
     ck = torch.load(args.ckpt, map_location=dev)
     res = evaluate(env, ck, args.record)
     print(json.dumps({k: v for k, v in res.items() if not k.startswith("per_clip")}, indent=1))
     if args.out:
         json.dump(res, open(args.out, "w"), indent=1)
-    if args.record is None and (args.dr_from or args.repeats > 1):
+    if args.out is None and args.record is None and (args.dr_from or args.repeats > 1):
         tag = f"dr-{args.dr_from or 'none'}{'' if args.dr_parts == 'all' else '-' + args.dr_parts}_x{args.repeats}"
         json.dump(res, open(args.ckpt.replace(".pt", f"_eval_{tag}.json"), "w"), indent=1)
     sys.exit(0)

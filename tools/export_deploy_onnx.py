@@ -14,7 +14,7 @@ the goal (motion.MotionLib.goal) and the keypoint-error block (mdp.MDP.kp_err) f
     proprio          [H*P]       supermimic.proprio_history
     root_quat_hist   [H*8]       supermimic.root_quat_history
     ref_kp           [(W+1)*6*7] supermimic.ref_bodies: world position + wxyz quaternion of pelvis, head, left wrist,
-                                 right wrist, left ankle, right ankle (motion.sparse5_bodies) at frames f..f+W
+                                 right wrist, left ankle, right ankle (RobotSpec body roles) at frames f..f+W
 Run with PartyMimic's venv and src on PYTHONPATH:
     PYTHONPATH=<partymimic>/src <partymimic>/.venv/bin/python export_deploy_onnx.py <ckpt.pt> <out.onnx>
 """

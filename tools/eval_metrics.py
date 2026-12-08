@@ -1,12 +1,13 @@
 """Tracking-accuracy and contact metrics for a set of checkpoints (same rollout protocol as the evaluator:
 each clip once from its first frame, friction 1.0, no randomization or noise, deterministic policy).
 
-Per checkpoint, averaged over all alive control steps of all 40 clips:
+Per checkpoint, averaged over all alive control steps of all clips:
   body_pos_cm   RMS error of the 14 tracked bodies (reference re-anchored to the robot root, as in the reward)
+  shared_body_pos_cm  the same RMS position metric on each clip's common surviving prefix across checkpoints
   body_ori_deg  RMS orientation error of the tracked bodies
   root_pos_cm   global root position error (drift)
   joint_deg     mean absolute joint-angle error
-  slip_cm_s     horizontal foot speed while the simulated foot is in contact (ankle link < CONTACT_Z)
+  slip_cm_s     horizontal foot speed while the simulated foot is in contact (ankle link < robot.contact_height)
   ref_slip_cm_s the same on the reference motion (retargeting artifacts set a floor)
   contact_acc   fraction of foot-frames whose contact state matches the reference
   pen_mm        mean ankle-height deficit below the flat-foot height (ground penetration proxy)
@@ -22,6 +23,7 @@ import os
 parser = argparse.ArgumentParser()
 parser.add_argument("ckpts", nargs="+")
 parser.add_argument("--robot", type=str, default="g1")
+parser.add_argument("--motion_dir", help="evaluate only the clips under this directory")
 parser.add_argument("--out", type=str, default="results/metrics")
 args = parser.parse_args()
 
@@ -36,20 +38,17 @@ from partymimic.motion import MotionLib
 from partymimic.networks import Policy, policy_kwargs
 from partymimic.robot import get_robot
 
-CONTACT_Z = 0.045  # ankle-roll link origin height below which a foot counts as in contact (flat foot: ~0.035 m)
-FLAT_Z = 0.033
-
 torch.backends.cuda.matmul.allow_tf32 = True
 dev = "cuda:0"
 robot = get_robot(args.robot)
 kin = Kinematics(robot, dev)
-motion = MotionLib.from_dir(robot.motion_dir, robot, kin, dev)
+motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
 _args_json = os.path.join(os.path.dirname(args.ckpts[0]), "args.json")  # one interface for all checkpoints (load_policy)
-motion.set_interface(json.load(open(_args_json)).get("interface", "joint") if os.path.exists(_args_json) else "joint",
-                     robot.tracked_bodies)
+run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
+motion.set_interface(run_args.get("interface", "joint"), robot.tracked_bodies, run_args.get("obs_err", "none"))
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
 C = len(motion.names)
-FEET = [robot.tracked_bodies.index(b) for b in ("left_ankle_roll_link", "right_ankle_roll_link")]
+FEET = mdp.feet
 
 
 def load_policy(ck):
@@ -75,6 +74,8 @@ def run(cks):
     clip_end = motion.clip_end[clip_of]
     keys = ("n", "ret", "pos", "ori", "root", "joint", "slip", "slip_n", "ref_slip", "ref_slip_n", "c_ok", "c_n", "pen")
     acc = {k: torch.zeros(N, device=dev) for k in keys}
+    shared_n = torch.zeros_like(acc["n"])
+    shared_body = torch.zeros_like(shared_n)
     hist, a = None, torch.zeros(N, robot.num_joints, device=dev)
     while not bool(env.done_eval.all()):
         o = env.observe()
@@ -84,14 +85,18 @@ def run(cks):
             sl = slice(m * C, (m + 1) * C)
             a[sl] = pi(hist[sl], g[sl])
         alive = (~env.done_eval).float()
-        f1 = env.f + 1
+        f1 = torch.minimum(env.f + 1, clip_end)
         out = env.step(a)
         S1 = env.state()
         t = out["terms"]
         bp, _, bv, _ = kin.forward(*S1)
         fz, fv = bp[:, FEET, 2], bv[:, FEET, :2].norm(dim=-1)
         rz, rv = motion.body_p[f1][:, FEET, 2], motion.body_v[f1][:, FEET, :2].norm(dim=-1)
-        c_sim, c_ref = fz < CONTACT_Z, rz < CONTACT_Z
+        c_sim, c_ref = fz < robot.contact_height, rz < robot.contact_height
+        # Comparisons across checkpoints use exactly the same clip frames.
+        common = alive.reshape(M, C).amin(0).repeat(M).bool()
+        shared_n += common
+        shared_body += torch.where(common, t["e_body_pos"], 0.0)
         acc["n"] += alive
         acc["ret"] += alive * out["r"]
         acc["pos"] += alive * t["e_body_pos"]
@@ -104,14 +109,20 @@ def run(cks):
         acc["ref_slip_n"] += alive * c_ref.float().sum(-1)
         acc["c_ok"] += alive * (c_sim == c_ref).float().sum(-1)
         acc["c_n"] += alive * 2
-        acc["pen"] += alive * (FLAT_Z - fz).clamp(min=0).sum(-1) / 2
-        env.f = torch.minimum(env.f, clip_end - 1)
+        acc["pen"] += alive * (robot.flat_ankle_height - fz).clamp(min=0).sum(-1) / 2
+
     clip_len = motion.clip_len[clip_of]
     res = []
     for m in range(M):
         s = {k: v[m * C : (m + 1) * C].sum().item() for k, v in acc.items()}
         n = s["n"]
+        sl = slice(m * C, (m + 1) * C)
         res.append({
+            "shared_body_pos_cm": 100 * (shared_body[sl].sum() / shared_n[sl].sum()).sqrt().item(),
+            "shared_frames": int(shared_n[sl].sum()),
+            "per_clip": {name: {"frames": int(acc["n"][sl][i]), "failed": bool(env.failed_eval[sl][i]),
+                                "return": float(acc["ret"][sl][i] / ((clip_len[sl][i] - 1) * MAX_STEP_REWARD))}
+                         for i, name in enumerate(motion.names)},
             "norm_return": (acc["ret"][m * C : (m + 1) * C] / ((clip_len[m * C : (m + 1) * C] - 1).float() * MAX_STEP_REWARD)).mean().item(),
             "n_failed": int(env.failed_eval[m * C : (m + 1) * C].sum().item()),
             "body_pos_cm": 100 * (s["pos"] / n) ** 0.5,
@@ -128,11 +139,11 @@ def run(cks):
 
 cks = [torch.load(p, map_location=dev) for p in args.ckpts]
 res = run(cks)
-cols = ["norm_return", "n_failed", "body_pos_cm", "body_ori_deg", "root_pos_cm", "joint_deg", "slip_cm_s", "ref_slip_cm_s", "contact_acc", "pen_mm"]
+cols = ["norm_return", "n_failed", "shared_body_pos_cm", "body_pos_cm", "body_ori_deg", "root_pos_cm", "joint_deg", "slip_cm_s", "ref_slip_cm_s", "contact_acc", "pen_mm"]
 lines = ["| checkpoint | train h | " + " | ".join(cols) + " |", "|---" * (len(cols) + 2) + "|"]
 for p, ck, r in zip(args.ckpts, cks, res):
     name = f"{os.path.basename(os.path.dirname(p))}/{os.path.basename(p)}"
-    lines.append(f"| {name} | {ck['wall_time'] / 3600:.2f} | " + " | ".join(f"{r[c]:.3f}" if isinstance(r[c], float) else str(r[c]) for c in cols) + " |")
+    lines.append(f"| {name} | {ck.get('wall_time', 0) / 3600:.2f} | " + " | ".join(f"{r[c]:.3f}" if isinstance(r[c], float) else str(r[c]) for c in cols) + " |")
 table = "\n".join(lines)
 print(table)
 os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)

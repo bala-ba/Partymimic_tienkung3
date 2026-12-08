@@ -20,14 +20,17 @@ class Mirror:
         names = list(robot.joint_names)
         perm, sign = [], []
         for n in names:
-            partner = n.replace("left_", "@").replace("right_", "left_").replace("@", "right_")
+            partner = robot.mirror_partner(n)
             perm.append(names.index(partner))
             sign.append(-1.0 if any(f"_{t}_" in n for t in _FLIP_TYPES) else 1.0)
         self.perm = torch.tensor(perm, device=device)
         self.sign = torch.tensor(robot.mirror_sign or sign, device=device)
         self.M = torch.diag(torch.tensor([1.0, -1.0, 1.0], device=device))
         self.xi_slices = xi_slices
-        unknown = set(xi_slices) - {"friction", "joint_offset", "com", "payload", "terrain"}
+        if "body_mass_scale" in xi_slices:
+            bodies = robot.mass_body_names
+            self.body_perm = torch.tensor([bodies.index(robot.mirror_partner(b)) for b in bodies], device=device)
+        unknown = set(xi_slices) - {"friction", "joint_offset", "com", "payload", "terrain", "solref", "armature", "damping", "body_mass_scale"}
         assert not unknown, f"mirror of sim-context entries {unknown} not defined"
 
     def joints(self, x: torch.Tensor) -> torch.Tensor:
@@ -44,6 +47,13 @@ class Mirror:
         out[..., sl] = self.joints(xi[..., sl])
         c = self.xi_slices["com"]
         out[..., c.start + 1] = -xi[..., c.start + 1]  # lateral COM offset
+        for field in ("armature", "damping"):
+            if field in self.xi_slices:
+                sl = self.xi_slices[field]
+                out[..., sl] = xi[..., sl][..., self.perm]
+        if "body_mass_scale" in self.xi_slices:
+            sl = self.xi_slices["body_mass_scale"]
+            out[..., sl] = xi[..., sl][..., self.body_perm]
         if "payload" in self.xi_slices:  # left / right wrist
             out[..., self.xi_slices["payload"]] = xi[..., self.xi_slices["payload"]].flip(-1)
         if "terrain" in self.xi_slices:

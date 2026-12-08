@@ -1,4 +1,39 @@
-# PartyMimic
+# PartyMimic · TienKung3
+
+## 天工三代训练
+
+本仓库提供天工三代的 29 自由度模型、4,444 条 50 Hz 训练动作（共 2,649,850 帧）、动作采样先验和 Stage 6 第 4,000 轮初始化权重。以下命令在 Linux x86_64 上运行，需要 NVIDIA GPU、兼容 CUDA 12.8 的驱动和 uv。历史 Stage 7 标准配置在 2,048 个并行环境下记录到约 14 GiB 的 PyTorch 显存保留峰值，另需为驱动和仿真留出显存。
+
+```bash
+git clone https://github.com/bala-ba/Partymimic_tienkung3.git
+cd Partymimic_tienkung3
+uv sync --frozen --python 3.10
+
+# 用全量训练集做两轮短测，运行物理仿真，更新世界模型、策略和价值网络，并保存断点
+STAGE7_PROFILE=smoke bash scripts/train_tienkung3_stage7.sh
+
+# 按历史 Stage 7 配置训练 12,000 轮
+STAGE7_ITERATIONS=12000 bash scripts/train_tienkung3_stage7.sh
+```
+
+正式训练默认使用可见 GPU 0。多卡机器可以在命令前设置 `CUDA_VISIBLE_DEVICES=1`。省略 `STAGE7_ITERATIONS` 时正式脚本将训练到 120,000 轮。短测输出在 `results/tienkung3_stage7/smoke/`，正式训练输出在 `results/tienkung3_stage7/train/`。在同一输出目录重复运行同一命令会从 `last.pt` 恢复；若要开始独立实验，把新的输出目录作为脚本的第一个参数传入。
+
+启动时脚本会校验 `data/tienkung3/` 全部 NPZ 的 SHA-256，再加载第 4,000 轮的世界模型、策略和价值网络。原始优化器和回放缓冲区不参与 Stage 7 初始化。训练只读取仓库内的天工轨迹和资产。每个 NPZ 的 `source_pkl` 字段记录重定向来源，加载器只使用天工姿态、关节顺序和帧率。
+
+如需从随机权重重训 Stage 5 和 6，在新检出中运行以下命令。Stage 5 使用历史清单的 64 条小集动作和 8 条留出动作。单独存放的补充片段和 Stage 7 验证、测试片段均不进入 Stage 7 训练库。
+
+```bash
+bash scripts/train_tienkung3_stage5.sh
+bash scripts/train_tienkung3_stage6.sh
+STAGE7_INIT=results/tienkung3_stage6/train_continued/last.pt STAGE7_ITERATIONS=12000 \
+  bash scripts/train_tienkung3_stage7.sh results/tienkung3_stage7/retrained
+```
+
+完成标准 12,000 轮训练后，可用 `.venv/bin/python tools/evaluate_tienkung3_stage7.py` 在 68 条验证动作上选模，再在 115 条独立测试动作上评估。
+
+Training data includes Motion Data by [Bones Studio](https://bones.studio/). Use of the underlying dataset is subject to the [BONES Motion Capture Dataset License Agreement](https://bones.studio/info/seed-license).
+
+## Original PartyMimic project
 
 <p align="center">
   <a href="https://roboparty.github.io/PartyMimic/"><img src="docs/static/cover.gif" width="100%" alt="PartyMimic: a general, fast-to-train humanoid low-level controller, built for agents"></a>
