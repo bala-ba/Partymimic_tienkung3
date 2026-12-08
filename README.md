@@ -51,20 +51,6 @@ STAGE7_NUM_ENVS=2048 STAGE7_WM_BATCH=1024 STAGE7_PI_BATCH=1024 bash scripts/trai
 
 Training data includes Motion Data by [Bones Studio](https://bones.studio/). Use of the underlying dataset is subject to the [BONES Motion Capture Dataset License Agreement](https://bones.studio/info/seed-license).
 
-### Stage 8 倒金字塔楼梯地形
-
-九块地形组成 18.60 × 18.60 m 的正方形，中心块位于世界坐标原点。每块边长 6 m，坑底为 1 × 1 m。自外向内有 8 圈宽 30 cm 的踏面，9 次下降各 10 cm。过渡带标高为 0 m，宽 30 cm，加上相邻两块各 10 cm 的平沿，连续平地宽 50 cm。坑底及阵列外侧的支撑平面标高均为 −0.90 m。[尺寸图](plan/stage8_terrain.png)
-
-训练入口 `partymimic.train` 通过 `--stage8_stairs` 加载固定场景，`--motion_dir` 指向已按上述世界坐标放置的参考动作。模拟器从动作的根位置重置。平地动作需要另行对齐台阶高度。世界模型和价值网络使用局部地形高度扫描，从已有平地策略起步可用 `--init_policy`。评估入口 `partymimic.evaluate` 从断点读取地形选项。
-
-```bash
-# 导出可在 MuJoCo 中单独打开的场景
-.venv/bin/python -m partymimic.stage8_terrain results/tienkung3_stage8/terrain.xml
-
-# 验证碰撞几何及天工三代足底接触。省略 --device 时仅在 CPU 核对几何
-.venv/bin/python tools/check_tienkung3_stage8.py --device cuda:0
-```
-
 ## Original PartyMimic project
 
 <p align="center">
