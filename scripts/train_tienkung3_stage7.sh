@@ -7,7 +7,6 @@ export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 TORCHINDUCTOR_COMPILE_THREADS=6 
 export PM_HOOK="$PWD/tools/check_tienkung3_stage7_sampling.py"
 profile=${STAGE7_PROFILE:-standard}
 if [[ "$profile" == smoke ]]; then
-    export TORCH_COMPILE_DISABLE=1
     default_iters=2
 else
     default_iters=120000

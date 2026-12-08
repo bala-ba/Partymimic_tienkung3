@@ -300,10 +300,10 @@ def check_fk(robot, kin, path, source, model, floor):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--xgmr-assets", required=True, type=Path, help="xGMR/assets/tienkung3")
-    parser.add_argument("--retarget-x", required=True, type=Path, help="Retarget_X repository")
+    parser.add_argument("--xgmr-assets", default=Path("assets/tienkung3"), type=Path, help="xGMR/assets/tienkung3")
+    parser.add_argument("--retarget-x", default=Path("assets/tienkung3/reference/retarget_x"), type=Path, help="Retarget_X repository")
     parser.add_argument("--sdk-urdf", type=Path, help="Compare each sole cylinder against the Xmimic SDK URDF")
-    parser.add_argument("--motion", required=True, nargs="+", type=Path, help="Stage 2 conditioned_ref NPZ clips")
+    parser.add_argument("--motion", default=sorted(Path("assets/tienkung3/reference/stage2").rglob("*.npz")), nargs="+", type=Path, help="Stage 2 conditioned_ref NPZ clips")
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
     robot = get_robot("tienkung3")

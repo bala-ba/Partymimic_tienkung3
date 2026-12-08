@@ -7,7 +7,8 @@ export XDG_CACHE_HOME="$PWD/.cache" WARP_CACHE_PATH="$PWD/.cache/warp" MJLAB_WAR
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 TORCHINDUCTOR_COMPILE_THREADS=6 PM_LAZY_FK=0
 export PM_HOOK="$PWD/tools/check_tienkung3_stage7_sampling.py"
 
-data=${TIENKUNG_10K_MOTION_DIR:-$PWD/data/tienkung3}
+data="${TIENKUNG_10K_MOTION_DIR:-$PWD/data/tienkung3_10k}"
+bundle="$PWD/assets/tienkung3/stage1_10k"
 root=results/tienkung3_stage1_10k
 num_envs=${STAGE7_NUM_ENVS:-8192}
 [[ "$num_envs" =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive integer for STAGE7_NUM_ENVS" >&2; exit 2; }
@@ -32,7 +33,7 @@ esac
 if [[ "$wm_batch" != 4096 || "$pi_batch" != 4096 ]]; then
     run="${run}_wm${wm_batch}_pi${pi_batch}"
 fi
-prior="$root/motion_prior.npz"
+prior="$run/motion_prior.npz"
 iterations=${STAGE7_ITERATIONS:-120000}
 [[ "$iterations" =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive integer for STAGE7_ITERATIONS" >&2; exit 2; }
 export PM_HOOK_AT="0,249,500,1000,2000,4000,6000,8000,10000,12000,$((iterations - 1))"
@@ -48,30 +49,24 @@ if [[ -s "$final_checkpoint" && -s "$run/last.pt" ]]; then
     echo "Found completed iteration $iterations in $run"
     exit 0
 fi
-# Bash must parse the launch before the long prior build, even if the script is edited while running.
-{
-    if [[ ! -s "$prior" ]]; then
-        (
-            flock 8
-            if [[ ! -s "$prior" ]]; then
-                .venv/bin/python -u tools/motion_prior.py "$data" "$root/motion_prior.partial.npz" --robot tienkung3 --glob '**/*.npz'
-                mv "$root/motion_prior.partial.npz" "$prior"
-            fi
-        ) 8>"$root/.motion_prior.lock"
-    fi
-    if [[ -s "$run/last.pt" ]]; then
-        weights=(--resume "$run/last.pt")
-    elif [[ -n "${STAGE7_RESUME_FROM:-}" ]]; then
-        weights=(--resume "$STAGE7_RESUME_FROM")
-    fi
+if [[ "$data" -ef "$PWD/data/tienkung3_10k" ]]; then
+    (cd "$data" && sha256sum --quiet -c "$bundle/motions.sha256")
+    prior="$bundle/motion_prior.npz"
+elif [[ ! -s "$prior" || ! -s "$run/last.pt" ]]; then
+    .venv/bin/python -u tools/motion_prior.py "$data" "$run/motion_prior.partial.npz" --robot tienkung3 --glob '**/*.npz'
+    mv "$run/motion_prior.partial.npz" "$prior"
+fi
+if [[ -s "$run/last.pt" ]]; then
+    weights=(--resume "$run/last.pt")
+elif [[ -n "${STAGE7_RESUME_FROM:-}" ]]; then
+    weights=(--resume "$STAGE7_RESUME_FROM")
+fi
 
-    .venv/bin/python -u -m partymimic.train \
-        --robot tienkung3 --motion_dir "$data" --motion_prior "$prior" --log_dir "$run" \
-        --dr_profile extended --iterations "$iterations" --seed 0 --num_envs "$num_envs" --buffer_steps 512 \
-        --wm_batch "$wm_batch" --pi_batch "$pi_batch" --v_gcons_n 8192 --warmup_steps 64 --wm_only_iters 125 \
-        --wm_mirror 0.5 --wrist_payload 2 --payload_p0 0.25 --act_lag 1,4 \
-        --div_k 24 --div_tau 0 --fail_reset 0.30 --reset_clip_cap 0.01 --reset_alloc lp --start_alloc lp \
-        --alloc_lambda 0.15 --alloc_last 1 --cover_clusters 24 --cover_m 8 --cover_cap 0.20 --cover_win 3000 \
-        --ckpt_every 2000 --log_every 50 "${mass_args[@]}" "${weights[@]}" 2>&1 | tee -a "$run/stdout.log"
-    exit
-}
+.venv/bin/python -u -m partymimic.train \
+    --robot tienkung3 --motion_dir "$data" --motion_prior "$prior" --log_dir "$run" \
+    --dr_profile extended --iterations "$iterations" --seed 0 --num_envs "$num_envs" --buffer_steps 512 \
+    --wm_batch "$wm_batch" --pi_batch "$pi_batch" --v_gcons_n 8192 --warmup_steps 64 --wm_only_iters 125 \
+    --wm_mirror 0.5 --wrist_payload 2 --payload_p0 0.25 --act_lag 1,4 \
+    --div_k 24 --div_tau 0 --fail_reset 0.30 --reset_clip_cap 0.01 --reset_alloc lp --start_alloc lp \
+    --alloc_lambda 0.15 --alloc_last 1 --cover_clusters 24 --cover_m 8 --cover_cap 0.20 --cover_win 3000 \
+    --ckpt_every 2000 --log_every 50 "${mass_args[@]}" "${weights[@]}" 2>&1 | tee -a "$run/stdout.log"
