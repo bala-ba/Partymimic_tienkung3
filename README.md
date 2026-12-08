@@ -2,7 +2,7 @@
 
 ## 天工三代训练
 
-本仓库提供天工三代的 29 自由度模型、4,444 条 50 Hz 训练动作（共 2,649,850 帧）、动作采样先验和 Stage 6 第 4,000 轮初始化权重。以下命令在 Linux x86_64 上运行，需要 NVIDIA GPU、兼容 CUDA 12.8 的驱动和 uv。历史 Stage 7 标准配置在 2,048 个并行环境下记录到约 14 GiB 的 PyTorch 显存保留峰值，另需为驱动和仿真留出显存。
+本仓库提供天工三代的 29 自由度模型、4,444 条 50 Hz 训练动作（共 2,649,850 帧）、动作采样先验和 Stage 6 第 4,000 轮初始化权重。以下命令在 Linux x86_64 上运行，需要 NVIDIA GPU、兼容 CUDA 12.8 的驱动、C/C++ 编译器和 uv。历史 Stage 7 标准配置在 2,048 个并行环境下记录到约 14 GiB 的 PyTorch 显存保留峰值，另需为驱动和仿真留出显存。
 
 ```bash
 git clone https://github.com/bala-ba/Partymimic_tienkung3.git
@@ -16,7 +16,7 @@ STAGE7_PROFILE=smoke bash scripts/train_tienkung3_stage7.sh
 STAGE7_ITERATIONS=12000 bash scripts/train_tienkung3_stage7.sh
 ```
 
-正式训练默认使用可见 GPU 0。多卡机器可以在命令前设置 `CUDA_VISIBLE_DEVICES=1`。省略 `STAGE7_ITERATIONS` 时正式脚本将训练到 120,000 轮。短测输出在 `results/tienkung3_stage7/smoke/`，正式训练输出在 `results/tienkung3_stage7/train/`。在同一输出目录重复运行同一命令会从 `last.pt` 恢复；若要开始独立实验，把新的输出目录作为脚本的第一个参数传入。
+首次运行会编译 PyTorch 和 Warp 内核，可能需要几分钟。正式训练默认使用可见 GPU 0。多卡机器可以在命令前设置 `CUDA_VISIBLE_DEVICES=1`。省略 `STAGE7_ITERATIONS` 时正式脚本将训练到 120,000 轮。短测输出在 `results/tienkung3_stage7/smoke/`，正式训练输出在 `results/tienkung3_stage7/train/`。在同一输出目录重复运行同一命令会从 `last.pt` 恢复；若要开始独立实验，把新的输出目录作为脚本的第一个参数传入。
 
 启动时脚本会校验 `data/tienkung3/` 全部 NPZ 的 SHA-256，再加载第 4,000 轮的世界模型、策略和价值网络。原始优化器和回放缓冲区不参与 Stage 7 初始化。训练只读取仓库内的天工轨迹和资产。每个 NPZ 的 `source_pkl` 字段记录重定向来源，加载器只使用天工姿态、关节顺序和帧率。
 
@@ -47,7 +47,23 @@ STAGE7_NUM_ENVS=2048 STAGE7_WM_BATCH=1024 STAGE7_PI_BATCH=1024 bash scripts/trai
 
 完成标准 12,000 轮训练后，可用 `.venv/bin/python tools/evaluate_tienkung3_stage7.py` 在 68 条验证动作上选模，再在 115 条独立测试动作上评估。
 
+如需复核训练模型的关节、接触与参考运动，可运行 `.venv/bin/python tools/check_tienkung3.py --device cuda:0`。仓库附带用于对照的 xGMR、Retarget_X 模型和四段参考动作。
+
 Training data includes Motion Data by [Bones Studio](https://bones.studio/). Use of the underlying dataset is subject to the [BONES Motion Capture Dataset License Agreement](https://bones.studio/info/seed-license).
+
+### Stage 8 倒金字塔楼梯地形
+
+九块地形组成 18.60 × 18.60 m 的正方形，中心块位于世界坐标原点。每块边长 6 m，坑底为 1 × 1 m。自外向内有 8 圈宽 30 cm 的踏面，9 次下降各 10 cm。过渡带标高为 0 m，宽 30 cm，加上相邻两块各 10 cm 的平沿，连续平地宽 50 cm。坑底及阵列外侧的支撑平面标高均为 −0.90 m。[尺寸图](plan/stage8_terrain.png)
+
+训练入口 `partymimic.train` 通过 `--stage8_stairs` 加载固定场景，`--motion_dir` 指向已按上述世界坐标放置的参考动作。模拟器从动作的根位置重置。平地动作需要另行对齐台阶高度。世界模型和价值网络使用局部地形高度扫描，从已有平地策略起步可用 `--init_policy`。评估入口 `partymimic.evaluate` 从断点读取地形选项。
+
+```bash
+# 导出可在 MuJoCo 中单独打开的场景
+.venv/bin/python -m partymimic.stage8_terrain results/tienkung3_stage8/terrain.xml
+
+# 验证碰撞几何及天工三代足底接触。省略 --device 时仅在 CPU 核对几何
+.venv/bin/python tools/check_tienkung3_stage8.py --device cuda:0
+```
 
 ## Original PartyMimic project
 

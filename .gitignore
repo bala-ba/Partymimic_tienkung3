@@ -25,6 +25,7 @@ logs/
 !data/tienkung3_eval/**/*.npz
 !assets/tienkung3/stage7/motion_prior.npz
 !assets/tienkung3/stage1_10k/motion_prior.npz
+!assets/tienkung3/reference/**/*.npz
 results/
 # third-party paper
 *.pdf

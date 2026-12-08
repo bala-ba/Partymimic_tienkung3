@@ -11,7 +11,7 @@ reproduced below.
 The meshes in `assets/tienkung3/meshes/` come from the TienKung3 description
 via xGMR. The TienKung hardware license is included in
 [`assets/tienkung3/LICENSE-TienKung`](assets/tienkung3/LICENSE-TienKung).
-The training MJCF adapts xGMR's `tiangong3_mjx_torque_headless.xml` and
+The reference MJCFs are included with [xGMR's license](assets/tienkung3/LICENSE-xGMR). The training MJCF adapts xGMR's `tiangong3_mjx_torque_headless.xml` and
 `tiangong3_xgmr.xml`. Its self-collision pairs and body capsules use the Retarget_X
 `tiangong3_capsule_v1` profile. The fourteen sole cylinders come from
 `Xmimic_sdk3/xmujoco/urdf/tiangong2dex_evt_mujoco.urdf`. The joint PD gains

@@ -79,7 +79,7 @@ def render(root, out, clips):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--motions", type=Path, default=Path(get_robot("tienkung3").motion_dir))
+    parser.add_argument("--motions", type=Path, default=Path("assets/tienkung3/reference/stage1"))
     parser.add_argument("--out", type=Path, default=Path("results/tienkung3_stage4/replay.mp4"))
     parser.add_argument("clips", nargs="*", default=CLIPS)
     args = parser.parse_args()

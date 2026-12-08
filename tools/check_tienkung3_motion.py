@@ -265,7 +265,7 @@ def main(args):
     for file in sorted(root.glob(robot.motion_glob)):
         sessions.setdefault(file.parent, []).append(file)
     source_files = sorted({*(s[len(s)//2] for s in sessions.values()), *examples})
-    conditioned = args.retarget_x / "output/bones_seed_tienkung3_stage2/conditioned_ref"
+    conditioned = args.conditioned
     files2 = [conditioned / p.parent.name / (p.stem+"_50Hz.npz") for p in examples]
     results = dict(device=args.device, sessions=len(sessions), tracked_bodies=robot.tracked_bodies)
     for stage, files in ((1,source_files),(2,files2)):
@@ -281,6 +281,7 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--motions", type=Path)
+    parser.add_argument("--conditioned", type=Path, default=Path("assets/tienkung3/reference/stage2"))
     parser.add_argument("--retarget-x", type=Path, default=Path("assets/tienkung3/reference/retarget_x"))
     parser.add_argument("--out", type=Path, default=Path("results/tienkung3_stage4"))
     parser.add_argument("--device", default="cuda:0")
