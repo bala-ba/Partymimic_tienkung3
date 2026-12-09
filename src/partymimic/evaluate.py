@@ -100,10 +100,10 @@ if args.dr_from:
             eval_lag = tuple(map(int, options.get("act_lag", "0,0").split(",")))
     else:
         robot = transfer_dr(robot, get_robot(args.dr_from), args.dr_parts)
+terrain.configure(_run_args)
 kin = Kinematics(robot, dev)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
 motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies, _run_args.get("obs_err") or "none")
-terrain.enabled = bool(_run_args.get("terrain"))
 if terrain.enabled:
     print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
@@ -131,6 +131,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     steps = torch.zeros(N, device=dev)
     body_sq = torch.zeros_like(steps)
     root_sq = torch.zeros_like(steps)
+    lost_track = torch.zeros_like(env.done_eval)
     push_rng = torch.Generator(device=dev).manual_seed(args.seed + 8761)
     n_push = torch.zeros(N, dtype=torch.long, device=dev)
     tick = 0
@@ -140,7 +141,7 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         S = env.state()
         o = env.observe()
         hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
-        a = pi(hist, motion.goal(env.f, K))
+        a = pi(hist, motion.goal(env.f, K), terrain_scan=terrain.scan(S, None) if terrain.controlnet else None)
         alive = ~env.done_eval.clone()
         if record:
             from partymimic.rotations import mat_to_quat
@@ -148,6 +149,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
             traj["root_p"].append(S[0].cpu()), traj["root_quat"].append(mat_to_quat(S[1]).cpu())
             traj["q"].append(S[4].cpu()), traj["f"].append(env.f.cpu()), traj["alive"].append(alive.cpu())
         out = env.step(a)
+        if terrain.stage8_stairs:
+            lost_track |= alive & out["lost_track"]
         ret += torch.where(alive, out["r"], 0.0)
         body_sq += torch.where(alive, out["terms"]["e_body_pos"], 0.0)
         root_sq += torch.where(alive, out["terms"]["e_root_pos"], 0.0)
@@ -185,11 +188,14 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
         "per_clip_progress": dict(zip(motion.names, (steps / (clip_len - 1).float()).clamp(max=1).view(args.repeats, C)
                                       .mean(0).round(decimals=3).tolist())),
     }
+    if terrain.stage8_stairs:
+        res.update(n_lost_track=int(lost_track.sum()),
+                   per_clip_lost_track=dict(zip(motion.names, lost_track.view(args.repeats, C).sum(0).tolist())))
     if args.push_xy:
         res.update(push_xy_m_s=args.push_xy, pushes=int(n_push.sum()), episodes_pushed=int((n_push > 0).sum()))
     if record:
         np.savez_compressed(record, names=np.array(motion.names), **{k: torch.stack(v).numpy() for k, v in traj.items()},
-                            ref_root_p=motion.root_p.cpu().numpy(), ref_root_R=motion.root_R.cpu().numpy(), ref_q=motion.q.cpu().numpy(),
+                            ref_root_p=motion.tracking_root(slice(None)).cpu().numpy(), ref_root_R=motion.root_R.cpu().numpy(), ref_q=motion.q.cpu().numpy(),
                             clip_start=motion.clip_start.cpu().numpy(), clip_len=motion.clip_len.cpu().numpy())  # fmt: skip
     return res
 

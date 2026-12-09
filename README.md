@@ -51,6 +51,69 @@ STAGE7_NUM_ENVS=2048 STAGE7_WM_BATCH=1024 STAGE7_PI_BATCH=1024 bash scripts/trai
 
 Training data includes Motion Data by [Bones Studio](https://bones.studio/). Use of the underlying dataset is subject to the [BONES Motion Capture Dataset License Agreement](https://bones.studio/info/seed-license).
 
+### Stage 8 倒金字塔楼梯地形
+
+在仓库根目录完成 `uv sync --frozen --python 3.10` 后，可以直接训练地形 ControlNet。两套入口都使用随仓库发布的 10k 第 240,000 轮基策略和历史实验的四条前进行走轨迹（三段循环、一段停止）。[基策略](checkpoints/tienkung3_10k_240000.pt) · [训练动作](assets/motions/tienkung3_stage8)
+
+```bash
+# 20 轮短测，随后检查基策略冻结、残差更新和动作对地形高程的响应
+bash scripts/test_tienkung3_stage8_controlnet.sh results/tienkung3_stage8/my_smoke
+.venv/bin/python tools/check_tienkung3_controlnet.py results/tienkung3_stage8/my_smoke
+
+# 按历史参数启动正式训练
+bash scripts/train_tienkung3_stage8_controlnet.sh results/tienkung3_stage8/controlnet
+```
+
+正式配置使用 16,384 个并行环境，世界模型与策略批量均为 8,192。随机种子为 0，前 1,000 轮只更新世界模型，目标共 100,000 轮，每 1,000 轮保存一次。使用同一输出目录重新执行正式训练命令，会从 `last.pt` 恢复。基策略、ControlNet、世界模型和价值网络的训练状态保存在运行目录中。
+
+并行规模可按显存调整。例如，`STAGE8_NUM_ENVS=512 STAGE8_BATCH=256 bash scripts/train_tienkung3_stage8_controlnet.sh results/tienkung3_stage8/controlnet_512`。续训时使用相同的环境数和批量。`CUDA_VISIBLE_DEVICES` 选择显卡，`STAGE8_ITERATIONS` 设置总轮数，`STAGE8_BASE` 可为新实验指定兼容的天工三代平地基策略。
+
+九块地形组成 18.60 × 18.60 m 的正方形，中心块位于世界坐标原点。每块边长 6 m，坑底为 1 × 1 m。自外向内有 8 圈宽 30 cm 的踏面，9 次下降各 10 cm。过渡带标高为 0 m，宽 30 cm，加上相邻两块各 10 cm 的平沿，连续平地宽 50 cm。坑底及阵列外侧的支撑平面标高均为 −0.90 m。[尺寸图](plan/stage8_terrain.png)
+
+训练入口 `partymimic.train` 通过 `--stage8_stairs` 加载固定场景，`--motion_dir` 指向已按上述世界坐标放置的参考动作。模拟器从动作的根位置重置。平地动作需要另行对齐台阶高度。世界模型和价值网络使用局部地形高度扫描，从已有平地策略起步可用 `--init_policy`。评估入口 `partymimic.evaluate` 从断点读取地形选项。
+
+```bash
+# 导出可在 MuJoCo 中单独打开的场景
+.venv/bin/python -m partymimic.stage8_terrain results/tienkung3_stage8/terrain.xml
+
+# 验证碰撞几何及天工三代足底接触。省略 --device 时仅在 CPU 核对几何
+.venv/bin/python tools/check_tienkung3_stage8.py --device cuda:0
+```
+
+#### 地形动作修正分支
+
+`--terrain_controlnet` 启用 Stage 8 地形，通过 `--init_policy` 导入天工三代的基策略。解码器末层激活的 256 维特征与当前 55 点高程拼接，经 `311 → 128 → 29` 的 ELU 分支产生本拍动作增量。高程以米为单位，表示采样点地面相对骨盆的高度，按机器人朝向排列。前后向从 −0.45 至 1.05 m 取 11 点，左右向从 −0.30 至 0.30 m 取 5 点。输出层的权重和偏置初始为零。策略优化器只更新分支，基策略及其观测、指令归一化统计保持冻结。
+
+此模式接受现有平地参考动作。每次重置从所选片段首帧开始，骨盆水平居中，参考站高以中央坑底为基准。基策略继续接收原有的相对运动指令。真实采样、世界模型想象和策略评估都按各自当前骨盆位姿重新采样高程。
+
+#### Stage 8 的高度奖励与终止
+
+天工三代每只脚从七个碰撞圆柱上取 21 个足底点。每只脚的净空取采样点到各自踏面的最小有符号垂直距离，负值表示穿入。足底离踏面 2 cm 以内给完整支撑权重，到 8 cm 线性减至零。双脚跨阶时按权重混合两侧踏面标高，双脚离地时逐渐转用骨盆正下方的地面。
+
+| 项目 | 楼梯上的计算方式 |
+| --- | --- |
+| 骨盆位置 | 跟踪相对当前支撑面的骨盆净高，允许 ±5 cm 的重心转移。水平位置仍跟踪参考路线。 |
+| 身体位置与速度 | 各跟踪刚体的水平位置按世界坐标与同帧参考直接比较。竖直位置按各自骨盆的相对高度比较，双脚使用下述足底净空。三个方向的位置平方误差相加后对刚体取平均。身体的竖直速度也相对各自骨盆计算。 |
+| 手腕附加奖励 | 单独的手腕位置核在骨盆位置与朝向对齐后衡量手腕姿态。 |
+| 左右脚位置与速度 | 各自跟踪足底净空。对平地参考的摆动脚，按该脚的速度向前看 0.10 秒，最多看一阶宽。遇上升踏面时，最低净空最多提高 10 cm，并给充分摆动的脚多留 10 cm 空间。已对齐楼梯的参考直接给出净空。支撑脚的目标垂直速度为零，摆动时逐渐放开。 |
+| 接触与滑移 | 训练中的接触奖励使用足底净空，悬空和穿入都降低接触分数。参考支撑期继续约束水平滑移。 |
+| 跌倒终止 | 当骨盆净高低于 `clamp(参考骨盆净高 − 0.25 m, 0, 0.55 m)`，或触发已有的倾倒条件时终止。抬高骨盆仍有跟踪代价。仿真和想象训练使用同一支撑面、同一高度与倾倒阈值，想象训练对阈值做平滑处理。 |
+| 路线失跟终止 | 每个控制步比较动作执行后骨盆与同帧参考骨盆的世界 XY 欧氏距离。连续 25 步严格超过 1.0 m 时以 `lost_track` 结束回合。任一步回到 1.0 m 以内（含边界）或重置环境都会清零计数。 |
+
+这里的参考净高取自原始动作。ControlNet 模式以平地为基准，已对齐楼梯的动作以参考支撑面为基准。评估报告中的位置 RMSE 衡量相对可视化参考路线的几何误差，包含奖励容差内的偏差。
+
+回放缓冲保存每次动作前的连续失跟步数。WM 想象从该计数起步，按预测位置逐帧更新。第 25 步的即时奖励计入，后续奖励与末端价值停止累加。价值网络接收归一化计数。新训练日志的 `lost_track_frac` 表示已结束回合中触发失跟的比例，评估报告按动作记录 `per_clip_lost_track`。
+
+```bash
+# 在 CPU 核对跨阶支撑、抬脚、终止边界与 MuJoCo 被动跌倒
+.venv/bin/python tools/check_tienkung3_stage8_heights.py
+
+# 用本次训练保存的策略，在同一地形的四条参考轨迹上逐条评估
+.venv/bin/python -m partymimic.evaluate --robot tienkung3 \
+  --run_dir results/tienkung3_stage8/controlnet --ckpt results/tienkung3_stage8/controlnet/last.pt \
+  --motion_dir assets/motions/tienkung3_stage8 --out results/tienkung3_stage8/controlnet/eval.json
+```
+
 ## Original PartyMimic project
 
 <p align="center">

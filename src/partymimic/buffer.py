@@ -28,9 +28,11 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
 
 class ReplayBuffer:
     def __init__(self, T: int, N: int, device: str, num_j: int, xi_dim: int, obs_dim: int | None = None,
-                 obs_state_dim: int | None = None):  # fmt: skip
+                 obs_state_dim: int | None = None, *, track_steps: bool = False):  # fmt: skip
         self.T, self.N, self.device = T, N, device
         self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim)
+        if track_steps:
+            self.fields["track_steps"] = ((), torch.uint8)
         self.data = {}
         for k, (shape, dt) in self.fields.items():
             shp = (T, N) + ((shape,) if isinstance(shape, int) else shape)
@@ -114,6 +116,8 @@ class ReplayBuffer:
         henv = env.unsqueeze(-1).expand_as(hrows)
         stateful = "o" in self.data
         start = {k: self.data[k][row, env] for k in ("s", "a_prev", "xi", "f") + (("obs_state",) if stateful else ())}
+        if "track_steps" in self.data:
+            start["track_steps"] = self.data["track_steps"][row, env]
         start["age"], start["env"] = age, env
         hist_d = {k: self.data[k][hrows, henv] for k in ("s", "a_prev", "xi", "f") + (("o",) if stateful else ())}
         return start, hist_d

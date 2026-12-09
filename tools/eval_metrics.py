@@ -7,10 +7,10 @@ Per checkpoint, averaged over all alive control steps of all clips:
   body_ori_deg  RMS orientation error of the tracked bodies
   root_pos_cm   global root position error (drift)
   joint_deg     mean absolute joint-angle error
-  slip_cm_s     horizontal foot speed while the simulated foot is in contact (ankle link < robot.contact_height)
+  slip_cm_s     horizontal foot speed in contact (Stage 8 uses sole proximity to the local tread)
   ref_slip_cm_s the same on the reference motion (retargeting artifacts set a floor)
   contact_acc   fraction of foot-frames whose contact state matches the reference
-  pen_mm        mean ankle-height deficit below the flat-foot height (ground penetration proxy)
+  pen_mm        mean sole penetration on Stage 8, otherwise ankle-height deficit below flat-foot height
 plus normalized return and failed clips.
 
     uv run python tools/eval_metrics.py logs/<run_a>/ckpt_003500.pt logs/<run_b>/ckpt_003500.pt --out results/metrics
@@ -30,6 +30,8 @@ args = parser.parse_args()
 import torch
 
 import partymimic.networks as networks
+from partymimic import stage8_terrain
+import partymimic.terrain as terrain
 from partymimic.dr import XiLayout
 from partymimic.env import TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
@@ -42,13 +44,18 @@ torch.backends.cuda.matmul.allow_tf32 = True
 dev = "cuda:0"
 robot = get_robot(args.robot)
 kin = Kinematics(robot, dev)
-motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
 _args_json = os.path.join(os.path.dirname(args.ckpts[0]), "args.json")  # one interface for all checkpoints (load_policy)
 run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
+terrain.configure(run_args)
+motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
+if terrain.enabled:
+    motion.set_terrain(args.motion_dir or robot.motion_dir)
 motion.set_interface(run_args.get("interface", "joint"), robot.tracked_bodies, run_args.get("obs_err", "none"))
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
 C = len(motion.names)
 FEET = mdp.feet
+if terrain.stage8_stairs:
+    motion.set_ref_contact(FEET)
 
 
 def load_policy(ck):
@@ -74,6 +81,9 @@ def run(cks):
     clip_end = motion.clip_end[clip_of]
     keys = ("n", "ret", "pos", "ori", "root", "joint", "slip", "slip_n", "ref_slip", "ref_slip_n", "c_ok", "c_n", "pen")
     acc = {k: torch.zeros(N, device=dev) for k in keys}
+    if terrain.stage8_stairs:
+        height_fall, tilt_fall = torch.zeros_like(env.done_eval), torch.zeros_like(env.done_eval)
+        lost_track = torch.zeros_like(env.done_eval)
     shared_n = torch.zeros_like(acc["n"])
     shared_body = torch.zeros_like(shared_n)
     hist, a = None, torch.zeros(N, robot.num_joints, device=dev)
@@ -81,18 +91,33 @@ def run(cks):
         o = env.observe()
         hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
         g = motion.goal(env.f, K)
+        scan = terrain.scan(env.state(), None) if terrain.controlnet else None
         for m, pi in enumerate(pis):
             sl = slice(m * C, (m + 1) * C)
-            a[sl] = pi(hist[sl], g[sl])
+            a[sl] = pi(hist[sl], g[sl], terrain_scan=scan[sl] if scan is not None else None)
         alive = (~env.done_eval).float()
         f1 = torch.minimum(env.f + 1, clip_end)
         out = env.step(a)
         S1 = env.state()
         t = out["terms"]
         bp, _, bv, _ = kin.forward(*S1)
-        fz, fv = bp[:, FEET, 2], bv[:, FEET, :2].norm(dim=-1)
-        rz, rv = motion.body_p[f1][:, FEET, 2], motion.body_v[f1][:, FEET, :2].norm(dim=-1)
-        c_sim, c_ref = fz < robot.contact_height, rz < robot.contact_height
+        fv = bv[:, FEET, :2].norm(dim=-1)
+        rv = motion.body_v[f1][:, FEET, :2].norm(dim=-1)
+        if terrain.stage8_stairs:
+            gap = t["sole_clearance"]
+            c_sim = stage8_terrain.contact_proximity(gap) >= .5
+            c_ref = motion.ref_contact[f1].bool()
+            penetration = (-gap).clamp_min(0)
+            height, tilt = mdp.termination_margins(S1, f1, t["support_z"])
+            ended = alive.bool() & out["term"]
+            height_fall |= ended & (height > 0)
+            tilt_fall |= ended & (tilt > 0)
+            lost_track |= ended & out["lost_track"]
+        else:
+            fz = motion.height_above_ground(bp[:, FEET], f1)
+            rz = motion.reference_foot_height(motion.body_p[f1][:, FEET], f1)
+            c_sim, c_ref = fz < robot.contact_height, rz < robot.contact_height
+            penetration = (robot.flat_ankle_height - fz).clamp_min(0)
         # Comparisons across checkpoints use exactly the same clip frames.
         common = alive.reshape(M, C).amin(0).repeat(M).bool()
         shared_n += common
@@ -109,7 +134,7 @@ def run(cks):
         acc["ref_slip_n"] += alive * c_ref.float().sum(-1)
         acc["c_ok"] += alive * (c_sim == c_ref).float().sum(-1)
         acc["c_n"] += alive * 2
-        acc["pen"] += alive * (robot.flat_ankle_height - fz).clamp(min=0).sum(-1) / 2
+        acc["pen"] += alive * penetration.mean(-1)
 
     clip_len = motion.clip_len[clip_of]
     res = []
@@ -134,6 +159,10 @@ def run(cks):
             "contact_acc": s["c_ok"] / s["c_n"],
             "pen_mm": 1000 * s["pen"] / n,
         })  # fmt: skip
+        if terrain.stage8_stairs:
+            causes = zip(height_fall[sl].tolist(), tilt_fall[sl].tolist(), lost_track[sl].tolist())
+            for clip, (height, tilt, lost) in zip(motion.names, causes):
+                res[-1]["per_clip"][clip].update(height_fall=height, tilt_fall=tilt, lost_track=lost)
     return res
 
 

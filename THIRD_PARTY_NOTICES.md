@@ -22,8 +22,11 @@ come from [Retarget_X](https://github.com/BenHuHuan/Retarget_X) at
 `67f7f4edfd9f44fb10301e5acd6e8c36355218fa`, with its Apache-2.0 license included.
 
 The TienKung3 NPZs contain target robot trajectories fitted by inverse kinematics
-and resampled at 50 Hz. The Stage 6 initialization weights were learned from
-TienKung3 trajectories. Training data includes Motion Data by
+and resampled at 50 Hz. Stage 8 uses four of these clips in
+`assets/motions/tienkung3_stage8/`. The Stage 6 initialization weights and the
+Stage 8 base policy (`checkpoints/tienkung3_10k_240000.pt`, iteration 240,000
+of the TienKung3 10k body-mass run) were learned from TienKung3 trajectories.
+Training data includes Motion Data by
 [Bones Studio](https://bones.studio/). Use of the underlying dataset is subject to the
 [BONES Motion Capture Dataset License Agreement](https://bones.studio/info/seed-license).
 

@@ -38,10 +38,15 @@ torch.backends.cuda.matmul.allow_tf32 = True
 dev = "cuda:0"
 ck = torch.load(args.ckpt, map_location=dev, weights_only=False)
 a_ = ck["args"]
-terrain.enabled = bool(a_.get("terrain"))  # the clips' <motion_dir>/terrain.json, as in training
+terrain.configure(a_)
 robot = get_robot(args.robot or a_.get("robot", "g1"))
 kin = Kinematics(robot, dev)
 files = sorted(glob.glob(os.path.join(args.motion_dir, "*.npz")))
+loader = load_npz
+if terrain.stage8_stairs:
+    native_files = sorted(glob.glob(os.path.join(args.motion_dir, robot.motion_glob), recursive=True))
+    if native_files:
+        files, loader = native_files, robot.load_motion
 K, Hh = a_["goal_frames"], a_["hist"]
 networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
 widths = lambda key, default: tuple(int(x) for x in a_.get(key, default).split(","))  # noqa: E731
@@ -50,7 +55,7 @@ t0 = time.time()
 pi = None
 ret_sum, n_clips, failed = 0.0, 0, {}
 for g0 in range(0, len(files), args.group):
-    motion = MotionLib(files[g0 : g0 + args.group], kin, dev, load_npz)
+    motion = MotionLib(files[g0 : g0 + args.group], kin, dev, loader)
     motion.set_interface(a_.get("interface", "joint"), robot.tracked_bodies, a_.get("obs_err") or "none")
     if terrain.enabled:
         motion.set_terrain(args.motion_dir)
@@ -79,7 +84,7 @@ for g0 in range(0, len(files), args.group):
             while not bool(env.done_eval.all()):
                 o = env.observe()
                 hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
-                a = pi(hist, motion.goal(env.f, K))
+                a = pi(hist, motion.goal(env.f, K), terrain_scan=terrain.scan(env.state(), None) if terrain.controlnet else None)
                 alive = ~env.done_eval.clone()
                 out = env.step(a)
                 ret += torch.where(alive, out["r"], 0.0)

@@ -148,7 +148,7 @@ parser.add_argument("--dec_hidden", type=str, default="2048,1024,512,256", help=
 parser.add_argument("--pi_ref_skip", action=ON, default=True,
                     help="reference-action skip connection, a = (q_ref(f+1) - q0) / alpha + network output")
 parser.add_argument("--pi_batch", type=int, default=2048)
-parser.add_argument("--pi_opt", type=str, default="muon", choices=["adam", "muon"],
+parser.add_argument("--pi_opt", type=str, default=None, choices=["adam", "muon"],
                     help="policy optimizer: muon = Muon (Jordan et al. 2024) on the weight matrices of the encoder and "
                          "decoder at Adam's update RMS (same lr), Adam on vectors")
 parser.add_argument("--pi_muon_io", action=ON, default=True,
@@ -190,7 +190,10 @@ parser.add_argument("--lr_decay_len", type=int, default=300)
 parser.add_argument("--lr_decay_by", type=int, default=1400,
                     help="with --lr_decay_ret: start the decay at this iteration at the latest, also if the training return "
                          "has not reached --lr_decay_ret (0 = no deadline)")
-parser.add_argument("--terrain", action="store_true",
+ground = parser.add_mutually_exclusive_group()
+ground.add_argument("--stage8_stairs", action="store_true", help="fixed 3x3 inverted stair terrain, world-frame reference motions")
+parser.add_argument("--terrain_controlnet", action="store_true", help="freeze a TienKung3 policy and add a terrain-conditioned 311-128-29 residual on Stage 8 stairs")
+ground.add_argument("--terrain", action="store_true",
                     help="static box terrain of the clips (<motion_dir>/terrain.json, partymimic.terrain): placed in the "
                          "simulator, seen by the world model and critic as a height scan (not by the policy); built by "
                          "partymimic.terrain_infer when missing, which also moves the clips failing its check out of the library")
@@ -225,9 +228,6 @@ from partymimic.robot import training_robot
 from partymimic.sensing import ObsPipeline
 import partymimic.terrain as terrain
 
-terrain.enabled = args.terrain
-terrain.SOFT = args.terrain_soft
-
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 torch.manual_seed(args.seed)
@@ -238,10 +238,28 @@ os.makedirs(args.log_dir, exist_ok=True)
 if args.resume:
     ck = torch.load(args.resume, map_location=dev, weights_only=False)
     saved = ck["args"]
+    if args.terrain_controlnet and not saved.get("terrain_controlnet"):
+        parser.error("Import a base policy with --init_policy when starting Terrain ControlNet")
+    args.terrain_controlnet = bool(saved.get("terrain_controlnet"))
+    if args.pi_opt is None:
+        args.pi_opt = saved.get("pi_opt")
+    if saved.get("stage8_stairs"):
+        args.stage8_stairs = True
+    elif args.stage8_stairs:
+        parser.error("This checkpoint used a different terrain. Use --init_policy for a new Stage 8 run.")
     if "resolved_dr" in saved:
         args.resolved_dr = saved["resolved_dr"]
         args.dr_profile = saved["dr_profile"]
         args.wrist_payload, args.payload_p0 = saved["wrist_payload"], saved["payload_p0"]
+if args.terrain_controlnet:
+    if args.robot != "tienkung3" or args.terrain or not (args.init_policy or args.resume or args.init):
+        parser.error("--terrain_controlnet requires a pretrained TienKung3 policy and the fixed Stage 8 stairs")
+    args.controlnet_base = (saved.get("controlnet_base") or saved.get("init_policy")) if args.resume else args.init_policy
+    args.stage8_stairs = True
+    if args.pi_opt == "muon" and not args.pi_muon_io:
+        args.pi_opt = "adam"  # Two Linear layers: both are I/O matrices.
+args.pi_opt = args.pi_opt or ("adam" if args.terrain_controlnet else "muon")
+terrain.configure(vars(args))
 robot = training_robot(args.robot, vars(args))
 args.resolved_dr = {**dataclasses.asdict(robot.dr), "com_body": robot.com_body}
 json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
@@ -267,7 +285,7 @@ pipe = ObsPipeline(robot, mdp, layout, dev, PHYSICS_DT)
 assert not pipe.stateful, f"{args.robot}: stateful sensing (filters, delays) is not supported"
 K, Hh, HZ = args.goal_frames, args.hist, args.horizon
 GOAL_DIM = motion.goal_dim(K)
-CRITIC_IN = inv_dim(J) + mdp.critic_extra + GOAL_DIM
+CRITIC_IN = inv_dim(J) + mdp.critic_extra + GOAL_DIM + int(terrain.stage8_stairs)
 
 widths = lambda s: tuple(int(x) for x in s.split(","))  # noqa: E731
 networks.RunningNorm.no_sync = True
@@ -327,11 +345,13 @@ if args.wm_opt == "muon":
                       weight_decay=args.muon_wd)
 else:
     opt_wm = torch.optim.Adam(wm.parameters(), **adam_kw(dev))
+policy_part = pi_l.terrain_mlp if args.terrain_controlnet else pi_l
 if args.pi_opt == "muon":
-    opt_pi = MuonAdam(pi_l, [pi_l.enc, pi_l.dec], lr=args.lr, betas=(args.pi_beta1, 0.95), fused=True, capturable=True,
+    policy_mlps = [policy_part] if args.terrain_controlnet else [pi_l.enc, pi_l.dec]
+    opt_pi = MuonAdam(policy_part, policy_mlps, lr=args.lr, betas=(args.pi_beta1, 0.95), fused=True, capturable=True,
                       io=args.pi_muon_io, weight_decay=args.muon_wd)
 else:
-    opt_pi = torch.optim.Adam(pi_l.parameters(), betas=(args.pi_beta1, 0.95), **adam_kw(ldev))
+    opt_pi = torch.optim.Adam(policy_part.parameters(), betas=(args.pi_beta1, 0.95), **adam_kw(ldev))
 NONFINITE = torch.zeros((), dtype=torch.long, device=ldev)  # skipped non-finite policy updates
 pi_avg = torch.optim.swa_utils.AveragedModel(pi_l, multi_avg_fn=torch.optim.swa_utils.get_ema_multi_avg_fn(args.pi_ema),
                                              use_buffers=True) if args.pi_ema > 0 else None  # fmt: skip
@@ -371,7 +391,11 @@ if args.resume:
     # live policy comes from "pi_live" and the average from "pi_avg"
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
     check_pruned(ck.get("args", {}), what=args.resume)
-    wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
+    wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"]))
+    if terrain.stage8_stairs:
+        critic.load_stage8_checkpoint(ck["critic"], ck["opt_v"])
+    else:
+        critic.load_state_dict(ck["critic"])
     pi_l.load_state_dict(ck.get("pi_live", ck["pi"]))
     load_opt_states(ck)
     start_it, wall_offset, sim_steps = ck["iteration"], ck["wall_time"], ck["sim_steps"]
@@ -393,10 +417,13 @@ elif args.init_policy:
     ck = torch.load(args.init_policy, map_location=dev, weights_only=False)
     if ck["args"]["robot"] != args.robot:
         raise ValueError("policy initialization requires the same robot and joint order")
-    pi.load_state_dict(ck["pi"])
-    pi_l.load_state_dict(ck["pi"])
+    if args.terrain_controlnet and not ck["args"].get("terrain_controlnet"):
+        pi.load_base_policy(ck["pi"])
+    else:
+        pi.load_state_dict(ck["pi"])
+    pi_l.load_state_dict(pi.state_dict())
     if pi_avg is not None:
-        pi_avg.module.load_state_dict(ck["pi"])
+        pi_avg.module.load_state_dict(pi.state_dict())
         pi_avg.n_averaged.fill_(1)
     print(f"--init_policy: {args.init_policy} (iteration {ck['iteration']})", flush=True)
     del ck
@@ -405,7 +432,11 @@ elif args.init:
     assert "critic" in ck, f"--init {args.init}: no critic (use last.pt)"
     check_pruned(ck.get("args", {}), what=args.init)
     try:
-        wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
+        wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"]))
+        if terrain.stage8_stairs:
+            critic.load_stage8_checkpoint(ck["critic"])
+        else:
+            critic.load_state_dict(ck["critic"])
     except RuntimeError as e:
         skip = {"log_dir", "motion_dir", "motion_prior", "init", "resume", "iterations", "seed", "ckpt_every", "ckpt_at"}
         diff = {k: v for k, v in ck.get("args", {}).items() if k not in skip and k in vars(args) and getattr(args, k) != v}
@@ -445,7 +476,7 @@ def _wm_err(S_hat, s1, mask):
 
 
 def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g, z):
-    a = pi(o_hist, g, z)
+    a = pi(o_hist, g, z, terrain.scan(S, None) if args.terrain_controlnet else None)
     S1 = wm.step(S, a, a_prev, xi_n)
     f1 = f + 1
     o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
@@ -463,7 +494,10 @@ def _imag_goals(f):
     return G, pi.encode(G[:HZ].flatten(0, 1)).view(HZ, f.shape[0], -1)
 
 
-def _reward_term(S, f, a, a_prev):
+def _reward_term(S, f, a, a_prev, previous_track_steps=None):
+    if terrain.stage8_stairs:
+        r, terms = mdp.reward(S, f, a, a_prev, terms=True, w_contact=args.contact_reward)
+        return r, mdp.soft_termination(S, f, support_z=terms["support_z"], previous_track_steps=previous_track_steps)
     return mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward), mdp.soft_termination(S, f)
 
 
@@ -486,10 +520,11 @@ def _clip_v(v):
     return v.clamp(-args.v_clip, args.v_clip) if args.v_clip > 0 else v
 
 
-def _critic_loss(X, Y):
-    if args.v_clip_raw:
-        return ((critic(X) - Y) ** 2).mean()
-    return ((V(X) - Y) ** 2).mean()
+def _critic_loss(X, Y, valid=None):
+    error = ((critic(X) if args.v_clip_raw else V(X)) - Y).square()
+    if valid is None:
+        return error.mean()
+    return (error * valid).sum() / valid.sum().clamp_min(1)
 
 
 @torch.no_grad()
@@ -498,7 +533,8 @@ def real_returns(s, xi_n):
     training reward recomputed on the recorded states: the simulator stores it without the contact term), bootstrapped
     with the critic if the episode did not end; (B,) returns, (B,) 1 where the whole window is recorded, (B, J) the
     recorded action at the start."""
-    w, ok = buffer.forward_from(s["age"], s["env"], HZ, ("s1", "a", "a_prev", "f", "done"))
+    keys = ("s1", "a", "a_prev", "f", "done") + (("track_steps",) if terrain.stage8_stairs else ())
+    w, ok = buffer.forward_from(s["age"], s["env"], HZ, keys)
     B = ok.shape[0]
     S1 = unflatten_state(w["s1"].flatten(0, 1))
     r, _ = reward_term(S1, (w["f"] + 1).flatten(), w["a"].flatten(0, 1), w["a_prev"].flatten(0, 1))
@@ -506,7 +542,12 @@ def real_returns(s, xi_n):
     c_t = torch.cat((torch.ones(1, B, device=dev), alive[:-1]), 0)
     disc = args.gamma ** torch.arange(HZ, device=dev, dtype=torch.float32).unsqueeze(-1)
     f_end = w["f"][-1] + 1
-    X_end = critic_input_c(unflatten_state(w["s1"][-1]), f_end, xi_n, motion.goal(f_end, K))
+    end_state = unflatten_state(w["s1"][-1])
+    g_end = motion.goal(f_end, K)
+    if terrain.stage8_stairs:
+        streak = mdp.advance_track_steps(w["track_steps"][-1], mdp.track_margin(end_state[0], f_end))
+        g_end = torch.cat((g_end, streak.unsqueeze(-1) / mdp.cfg.stair_track_steps), -1)
+    X_end = critic_input_c(end_state, f_end, xi_n, g_end)
     G = (disc * c_t * r.view(HZ, B)).sum(0) + args.gamma**HZ * alive[-1] * V(X_end)
     return G, ok.float(), w["a"][0]
 
@@ -519,11 +560,18 @@ def _critic_input(S, f, xi_n, g):
     return torch.cat((mdp.critic_features(S, f, xi_n), g), -1)
 
 
+def compile_critic_input(fn):
+    # Triton 3.5 on SM120 fails to lower an autotuned persistent reduction in
+    # the Stage 8 scan/support backward. Its default reduction tile compiles.
+    options = {"triton.autotune_pointwise": False} if terrain.stage8_stairs else None
+    return torch.compile(fn, options=options)
+
+
 wm_rollout = torch.compile(_wm_rollout)
 wm_err = torch.compile(_wm_err)
 imag_step = torch.compile(_imag_step)
 reward_term = torch.compile(_reward_term)
-critic_input_c = torch.compile(_critic_input)
+critic_input_c = compile_critic_input(_critic_input)
 wm_norm_data_c = torch.compile(_wm_norm_data)
 gae_targets_c = torch.compile(_gae_targets)
 critic_loss_c = torch.compile(_critic_loss)
@@ -607,8 +655,12 @@ def sample_valid_starts(B: int):
 def ema_update():
     """The EMA step of ``AveragedModel.update_parameters`` (same lerp) without its host-side first-call test; the
     host-side counter n_averaged is advanced by the training loop."""
-    avg = list(pi_avg.module.parameters()) + list(pi_avg.module.buffers())
-    live = [t.detach() for t in list(pi.parameters()) + list(pi.buffers())]
+    if args.terrain_controlnet:
+        avg = list(pi_avg.module.terrain_mlp.parameters())
+        live = [t.detach() for t in pi.terrain_mlp.parameters()]
+    else:
+        avg = list(pi_avg.module.parameters()) + list(pi_avg.module.buffers())
+        live = [t.detach() for t in list(pi.parameters()) + list(pi.buffers())]
     assert all(t.is_floating_point() for t in avg)
     torch._foreach_lerp_(avg, live, 1 - args.pi_ema)
 
@@ -683,7 +735,7 @@ def _gc_scale(S_c, B):
     return torch.cat([v.flatten(2) for v in d], -1).flatten(0, 1).std(0).clamp(min=1e-6)
 
 
-def value_grad_targets(Ss, r, d, c_t, v_boot, S_all, f_all, A_flat, Ap_flat):
+def value_grad_targets(Ss, r, d, c_t, v_boot, S_all, f_all, A_flat, Ap_flat, previous_track_steps):
     """--v_gcons: grad_{S_k} G_k for k = 1..H-1, G_k the imagined return from S_k bootstrapped with V(S_H): the BPTT state
     gradients of the policy loss (retained on Ss) minus the direct terms of the reward and soft termination at S_k (they
     belong to the step into S_k), over gamma^k c_k. Returns the state-shaped targets ((H-1) B rows) and a mask c_k > 0.5."""
@@ -701,7 +753,8 @@ def value_grad_targets(Ss, r, d, c_t, v_boot, S_all, f_all, A_flat, Ap_flat):
         w_d = (args.gamma * disc * ct)[:-1].flatten() * Gk.flatten()  # termination at S_{t+1}: gamma^{t+1} c_t G_{t+1}
         ck = (disc * ct)[1:]  # gamma^k c_k
     S_leaf = tuple(x[:n].detach().requires_grad_() for x in S_all)
-    rl, dl = reward_term(S_leaf, f_all[:n], A_flat[:n].detach(), Ap_flat[:n].detach())
+    streak = previous_track_steps[:n] if previous_track_steps is not None else None
+    rl, dl = reward_term(S_leaf, f_all[:n], A_flat[:n].detach(), Ap_flat[:n].detach(), streak)
     loc = torch.autograd.grad((w_r * rl - w_d * dl).sum(), S_leaf, allow_unused=True)
     out = []
     for i in range(6):
@@ -758,7 +811,7 @@ def policy_step():
     set_requires_grad(critic, False)
     B = args.pi_batch
     G_all, Z_all = _imag_goals(f)
-    g0, g = G_all[0], G_all[HZ]
+    critic_goals = G_all
     S0 = S
     Ss, As, Aps, Fs = [], [], [], []
     for t in range(HZ):
@@ -769,7 +822,15 @@ def policy_step():
     S_all = tuple(flat([St[i] for St in Ss]) for i in range(6))
     f_all = flat(Fs)
     A_flat, Ap_flat = flat(As), flat(Aps)
-    r, d = reward_term(S_all, f_all, A_flat, Ap_flat)
+    previous_track_steps = valid = None
+    if terrain.stage8_stairs:
+        history = mdp.track_history(s["track_steps"], S_all[0].detach().view(HZ, B, 3), f_all.view(HZ, B))
+        previous_track_steps = history[:-1].flatten()
+        valid = (history[:-1] < mdp.cfg.stair_track_steps).int().cumprod(0).bool().flatten()
+        # Only the value function gets the episode counter. Policy goals above retain their pretrained layout.
+        critic_goals = torch.cat((G_all, history.unsqueeze(-1) / mdp.cfg.stair_track_steps), -1)
+    g0, g = critic_goals[0], critic_goals[HZ]
+    r, d = reward_term(S_all, f_all, A_flat, Ap_flat, previous_track_steps)
     r, d = r.view(HZ, B), d.view(HZ, B)
     v_boot = V(critic_input_c(S, f, xi_n, g))
     # survival products as a loop (cumprod's backward reads the host)
@@ -798,7 +859,7 @@ def policy_step():
     opt_pi.zero_grad(set_to_none=True)
     loss.backward()
     if GC_ON:
-        gc_T, gc_m = value_grad_targets(Ss, r, d, c_t, v_boot, S_all, f_all, A_flat, Ap_flat)
+        gc_T, gc_m = value_grad_targets(Ss, r, d, c_t, v_boot, S_all, f_all, A_flat, Ap_flat, previous_track_steps)
     gn = nn.utils.clip_grad_norm_(pi.parameters(), 1.0)
     if args.pi_clip_value > 0:
         nn.utils.clip_grad_value_(pi.parameters(), args.pi_clip_value)
@@ -810,8 +871,8 @@ def policy_step():
             pi_avg.update_parameters(pi)
     set_requires_grad(wm, True)
     set_requires_grad(critic, True)
-    CS.update(S0=S0, Ss=[tuple(x.detach() for x in St) for St in Ss], f0=s["f"], Fs=Fs, G_all=G_all, xi_n=xi_n,
-              rews=rews, dones=dones, gc=(gc_T, gc_m) if GC_ON else None)  # fmt: skip
+    CS.update(S0=S0, Ss=[tuple(x.detach() for x in St) for St in Ss], f0=s["f"], Fs=Fs, G_all=critic_goals, xi_n=xi_n,
+              rews=rews, dones=dones, valid=valid, gc=(gc_T, gc_m) if GC_ON else None)  # fmt: skip
     return loss.detach(), (r_sum / HZ / 0.1).mean(), gn.detach(), c.mean().detach()
 
 
@@ -847,7 +908,8 @@ def critic_fit():
         perm = torch.randperm(n, device=dev)
         for i in range(args.critic_minibatches):
             idx = perm[i * mb : (i + 1) * mb]
-            v_loss = critic_loss_c(Xf[idx], Yf[idx])
+            valid = CS["valid"]
+            v_loss = critic_loss_c(Xf[idx], Yf[idx], valid[idx] if valid is not None else None)
             v_tot = v_loss
             if GC_ON and ep < args.v_gcons_epochs:
                 gi = torch.randint(0, gc_m.shape[0], (min(args.v_gcons_n, gc_m.shape[0]),), device=dev)
@@ -920,7 +982,7 @@ if args.reset_alloc != "none" or args.start_alloc != "none":
           f"{args.start_alloc}; best prior: " + "; ".join(ALLOC.unit_names[u] for u in top), flush=True)  # fmt: skip
     if RESUME_CTRL is not None and "alloc" in RESUME_CTRL:
         ALLOC.load_state_dict(RESUME_CTRL["alloc"])
-buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim)
+buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim, track_steps=terrain.stage8_stairs)
 obs_hist = torch.zeros(args.num_envs, Hh, mdp.obs_dim, device=dev)
 
 
@@ -936,9 +998,10 @@ def _collect_core():
     oh = CG["obs_hist"]
     oh_new = torch.where(fresh[:, None, None], o.unsqueeze(1).expand_as(oh), torch.cat((oh[:, 1:], o.unsqueeze(1)), 1))
     g = motion.goal(env.f, K)
-    pi.obs_norm.update(o)
-    pi.goal_norm.update(g)
-    a = pi(oh_new, g)
+    if not args.terrain_controlnet:
+        pi.obs_norm.update(o)
+        pi.goal_norm.update(g)
+    a = pi(oh_new, g, terrain_scan=terrain.scan(env.state(), None) if args.terrain_controlnet else None)
     a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
     out = env.step_core(a)
     buffer.add_device(out)
@@ -952,6 +1015,8 @@ def _collect_core():
     CG["f"].copy_(env.f), CG["ep_step"].copy_(env.ep_step), CG["a_prev"].copy_(env.a_prev)
     env.f, env.ep_step, env.a_prev = CG["f"], CG["ep_step"], CG["a_prev"]
     core = {"done": out["done"], "term": out["term"], "f": out["f"], "r_mean": out["r"].mean() / 0.1}
+    if terrain.stage8_stairs:
+        core["lost_track_sum"] = out["lost_track"].sum()
     if ALLOC is not None:
         ALLOC.observe(out["f"], out["r"], out["term"])
     out = env.step_tail_masked(out)  # writes f, ep_step, a_prev in place
@@ -1014,6 +1079,8 @@ def collect(n_steps: int, stats: dict):
         core = collect_graphed_step()
         sim_steps += args.num_envs
         stats["r"].append(core["r_mean"].clone())
+        if terrain.stage8_stairs:
+            stats["lost_track"].append(core["lost_track_sum"].clone())
         # every step appends; steps without an ended episode carry NaN means (skipped in the log)
         for k_s, k_c in (("ep_len", "ep_len"), ("ep_ret", "ep_ret"), ("term", "term_sum"), ("done", "done_sum")):
             stats[k_s].append(core[k_c].clone())
@@ -1121,12 +1188,15 @@ def learner_namespace():
     motion_l = _to_device(motion, ldev)
     motion_l.__dict__.pop("goal", None)  # the compiled method of the actor's copy
     motion_l.device = ldev
+    motion_l.kin = kin_l
+    if motion_l.lazy_fk:
+        motion_l.set_interface(args.interface, robot.tracked_bodies, args.obs_err)
     motion_l.goal = torch.compile(motion_l.goal)
     mdp_l = _to_device(mdp, ldev)
     for k in ("reward", "termination", "obs"):
         mdp_l.__dict__.pop(k, None)
     mdp_l.kin, mdp_l.motion = kin_l, motion_l
-    buffer_l = ReplayBuffer(args.buffer_steps, args.num_envs, ldev, J, layout.dim)
+    buffer_l = ReplayBuffer(args.buffer_steps, args.num_envs, ldev, J, layout.dim, track_steps=terrain.stage8_stairs)
     buffer_l.use_device_ptr(device_size=True)
     L = dict(globals())
     L.update(pi=pi_l, Q0=Q0.to(ldev), wm=copy.deepcopy(wm).to(ldev), buffer=buffer_l, motion=motion_l, mdp=mdp_l, kin=kin_l,
@@ -1137,9 +1207,9 @@ def learner_namespace():
         g = inner or f
         g = types.FunctionType(g.__code__, L, name, g.__defaults__, g.__closure__)
         L[name] = torch.no_grad()(g) if inner is not None else g
-    for name in ("imag_step", "reward_term", "critic_input_c", "gae_targets_c", "critic_loss_c"):
-        L[name] = torch.compile(L[{"critic_input_c": "_critic_input", "gae_targets_c": "_gae_targets",
-                                   "critic_loss_c": "_critic_loss"}.get(name, "_" + name)])  # fmt: skip
+    L["critic_input_c"] = compile_critic_input(L["_critic_input"])
+    for name in ("imag_step", "reward_term", "gae_targets_c", "critic_loss_c"):
+        L[name] = torch.compile(L["_" + name.removesuffix("_c")])
     return L
 
 
@@ -1154,7 +1224,8 @@ class Pipe:
         a_t = list(wm.parameters()) + list(wm.buffers()) + list(pi.buffers())
         self.a_src, self.a_dst = a_t, list(wm_l.parameters()) + list(wm_l.buffers()) + list(pi_l.buffers())
         self.a_wire = wire_dtypes(wm, list(wm.parameters())) + [t.dtype for t in a_t[len(list(wm.parameters())):]]
-        self.p_src, self.p_dst = list(pi_l.parameters()), list(pi.parameters())
+        self.p_src = [p for p in pi_l.parameters() if p.requires_grad]
+        self.p_dst = [p for p in pi.parameters() if p.requires_grad]
         self.p_wire = wire_dtypes(pi_l, self.p_src)
         self.to_l, self.to_a = Link(dev, ldev), Link(ldev, dev)
 
@@ -1215,6 +1286,8 @@ else:
 
 
 stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "done": []}
+if terrain.stage8_stairs:
+    stats["lost_track"] = []
 collect(args.warmup_steps, stats)  # the replay buffer is not checkpointed, so a resumed run refills it too
 if args.pipeline:
     PIPE.sync_actor(args.warmup_steps)
@@ -1224,12 +1297,14 @@ if log_f.tell() == 0:
     log_f.write("iteration,wall_h,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gradnorm,imag_survival,sim_rew,ep_len,ep_ret_norm,term_frac,it_per_s,lr"
                 ",pi_lr,pi_mult,nonfinite" + (",wm_skip,v_skip" if args.wm_guard > 0 or args.v_guard > 0 else "")
                 + (",v_sat" if args.v_clip > 0 else "")
-                + (",al_ent,al_top1,al_n_on,al_n_cool,al_noise" if ALLOC is not None else "") + "\n")  # fmt: skip
+                + (",al_ent,al_top1,al_n_on,al_n_cool,al_noise" if ALLOC is not None else "")
+                + (",lost_track_frac" if terrain.stage8_stairs else "") + "\n")  # fmt: skip
     log_f.flush()
 LOG_EXTRA = "pi_lr" in open(log_path).readline()  # lr = base LR; pi_lr = policy LR (x pi_mult)
 LOG_SKIP = "wm_skip" in open(log_path).readline()
 LOG_VSAT = "v_sat" in open(log_path).readline()
 LOG_ALLOC = "al_ent" in open(log_path).readline()
+LOG_TRACK = "lost_track_frac" in open(log_path).readline()
 # Additional --ckpt_at milestones are policy-only. Periodic and final saves also refresh the resumable last.pt.
 CKPT_POOL, CKPT_PENDING = ThreadPoolExecutor(max_workers=1), []
 
@@ -1331,7 +1406,9 @@ for it in range(start_it, args.iterations):
         ips = args.log_every / (time.time() - t_log)
         t_log = time.time()
         wall_h = (time.time() - t_start) / 3600
-        term_frac = float(sum(float(v) for v in stats["term"]) / max(sum(float(v) for v in stats["done"]), 1))
+        n_done = max(sum(float(v) for v in stats["done"]), 1)
+        term_frac = sum(float(v) for v in stats["term"]) / n_done
+        track_frac = sum(float(v) for v in stats.get("lost_track", ())) / n_done
         row = [it + 1, wall_h, sim_steps, mean(agg["wm"]), mean(agg["wm8"]), mean(agg["pi"]), mean(agg["v"]), mean(agg["ir"]),
                mean(agg["gn"]), mean(agg["surv"]), mean(stats["r"]), mean_nn(stats["ep_len"]), mean_nn(stats["ep_ret"]), term_frac, ips, lr]  # fmt: skip
         extra = [lr * pi_mult, float(pi_mult), int(NONFINITE)] if LOG_EXTRA else []
@@ -1342,6 +1419,8 @@ for it in range(start_it, args.iterations):
         AL_DIAG = ALLOC.diag() if ALLOC is not None else None
         if LOG_ALLOC:
             extra += [AL_DIAG[k] for k in ("ent", "top1", "n_learn", "n_stuck", "noise")]
+        if LOG_TRACK:
+            extra.append(track_frac)
         log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row + extra) + "\n")
         deadline = args.lr_decay_by > 0 and it + 1 >= args.lr_decay_by
         if args.lr_decay_ret > 0 and DECAY_AT[0] is None and (row[12] >= args.lr_decay_ret or deadline):
@@ -1351,6 +1430,7 @@ for it in range(start_it, args.iterations):
         log_f.flush()
         print(f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f} | pi {row[5]:.3f} v {row[6]:.4f} imag_r {row[7]:.3f} surv {row[9]:.3f} "
               f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s"
+              + (f" | lost_track {track_frac:.3f}" if terrain.stage8_stairs else "")
               + (" | G>V {:.2f} sil {:.4f}".format(*SIL_DIAG.tolist()) if args.sil > 0 else "")
               + (" | gcons err {:.3f} cos {:.3f} den {:.3g}".format(*GC_DIAG.tolist()) if GC_ON else "")
               + (" | kp_aux rms {:.4f}".format(*KP_DIAG.tolist()) if args.kp_aux > 0 else "")

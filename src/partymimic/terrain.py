@@ -15,6 +15,8 @@ import os
 import mujoco
 import torch
 
+from . import stage8_terrain
+
 BOXES, BOX = 16, 7  # 16: one solid box per stair step, a ladder is its rungs and two rails
 XI_DIM = BOXES * BOX
 PARK = (0.0, 0.0, -10.0, 0.05, 0.05, 0.05, 0.0)
@@ -29,7 +31,25 @@ def scan_points(device) -> torch.Tensor:
     return torch.stack(torch.meshgrid(gx, gy, indexing="ij"), -1).reshape(-1, 2)
 
 enabled = False
+stage8_stairs = False
+controlnet = False
 SOFT = 0.0  # --terrain_soft: edge width (m) of the scanned boxes; 0: hard edges (no gradient in x, y, yaw)
+
+
+def configure(options: dict) -> None:
+    global enabled, stage8_stairs, controlnet, SOFT
+    enabled = bool(options.get("terrain"))
+    controlnet = bool(options.get("terrain_controlnet"))
+    stage8_stairs = controlnet or bool(options.get("stage8_stairs"))
+    SOFT = options.get("terrain_soft", 0.0)
+    if enabled and stage8_stairs:
+        raise ValueError("Choose one of --terrain and --stage8_stairs")
+
+
+def scan_dim_delta() -> int:
+    if enabled:
+        return SCAN_DIM - XI_DIM
+    return SCAN_DIM if stage8_stairs else 0
 
 
 def load(motion_dir: str, names: list[str], device: str) -> tuple[torch.Tensor, int]:
@@ -56,7 +76,7 @@ def top(boxes: torch.Tensor, x: torch.Tensor, y: torch.Tensor, soft: float = 0.0
     return torch.where((u < b[..., 3]) & (v < b[..., 4]), h, torch.zeros_like(dx)).amax(-1).clamp(min=0)
 
 
-def scan(S, boxes_flat: torch.Tensor) -> torch.Tensor:
+def scan(S, boxes_flat: torch.Tensor | None) -> torch.Tensor:
     """Terrain height at the SCAN points around the root of state S minus the root height [..., SCAN_DIM]."""
     p, R = S[0], S[1]
     yaw = torch.atan2(R[..., 1, 0], R[..., 0, 0])
@@ -64,11 +84,17 @@ def scan(S, boxes_flat: torch.Tensor) -> torch.Tensor:
     g = scan_points(p.device).to(p.dtype)
     x = p[..., 0:1] + c * g[:, 0] - s * g[:, 1]
     y = p[..., 1:2] + s * g[:, 0] + c * g[:, 1]
-    return top(boxes_flat.unflatten(-1, (BOXES, BOX)), x, y, SOFT) - p[..., 2:3]
+    if boxes_flat is None:
+        h = stage8_terrain.height(x, y)
+    else:
+        h = top(boxes_flat.unflatten(-1, (BOXES, BOX)), x, y, SOFT)
+    return h - p[..., 2:3]
 
 
 def with_scan(S, xi_n: torch.Tensor) -> torch.Tensor:
     """xi_n with its terrain columns (the last XI_DIM) replaced by the height scan of S."""
+    if stage8_stairs:
+        return torch.cat((xi_n, scan(S, None)), -1)
     if not enabled:
         return xi_n
     return torch.cat((xi_n[..., :-XI_DIM], scan(S, xi_n[..., -XI_DIM:])), -1)

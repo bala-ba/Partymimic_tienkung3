@@ -128,8 +128,7 @@ class WorldModel(nn.Module):
         # the net predicts velocity increments plus small position corrections)
         self.structured, self.dt = structured, dt
         self.in_dim = inv_dim(num_j) + num_j * (2 if use_prev_action else 1) + xi_dim
-        if terrain.enabled:
-            self.in_dim += terrain.SCAN_DIM - terrain.XI_DIM
+        self.in_dim += terrain.scan_dim_delta()
         self.out_dim = 3 + 3 + 3 + 3 + num_j + num_j
         n_out = 4 * self.out_dim + 2 if contact_modes else self.out_dim
         self.net = mlp(self.in_dim, list(hidden), n_out, act=nn.SiLU, layer_norm=True)
@@ -313,7 +312,7 @@ class Policy(nn.Module):
     def __init__(self, obs_dim: int, goal_dim: int, act_dim: int, hist: int = 10, z_dim: int = 32,
                  enc_hidden=(2048, 1024, 512, 256), dec_hidden=(2048, 1024, 512, 256), ref_skip=None,
                  ref_enc: str = "mlp", goal_frames: int = 10, xattn_dim: int = 128, xattn_heads: int = 4,
-                 obs_err: int = 0, kp_skip=None, kp_aux: int = 0):  # fmt: skip
+                 obs_err: int = 0, kp_skip=None, kp_aux: int = 0, terrain_controlnet: bool = False):  # fmt: skip
         super().__init__()
         self.hist, self.obs_err = hist, obs_err
         base = obs_dim - obs_err
@@ -339,8 +338,24 @@ class Policy(nn.Module):
             self.kp2q = FrozenMLP(goal_dim, list(kp_skip[1]), act_dim)
             self.register_buffer("kp_alpha", torch.tensor(kp_skip[0], dtype=torch.float32))
         self.aux = nn.Linear(z_dim, kp_aux) if kp_aux else None
+        self.terrain_mlp = None
+        if terrain_controlnet:
+            if dec_hidden[-1] != 256 or act_dim != 29:
+                raise ValueError("Terrain ControlNet expects 256 decoder features and 29 actions")
+            self.requires_grad_(False)
+            self.terrain_mlp = mlp(256 + terrain.SCAN_DIM, [128], 29)
+            nn.init.zeros_(self.terrain_mlp[-1].weight)
+            nn.init.zeros_(self.terrain_mlp[-1].bias)
 
-    def forward(self, obs_hist: torch.Tensor, goal: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
+    def load_base_policy(self, state: dict) -> None:
+        """Strictly import the full base, including normalization statistics, into a fresh branch."""
+        branch = {f"terrain_mlp.{k}": v for k, v in self.terrain_mlp.state_dict().items()}
+        if any(k in state for k in branch):
+            raise ValueError("Expected a base policy checkpoint without a terrain branch")
+        self.load_state_dict({**state, **branch})
+
+    def forward(self, obs_hist: torch.Tensor, goal: torch.Tensor, z: torch.Tensor | None = None,
+                terrain_scan: torch.Tensor | None = None) -> torch.Tensor:
         """obs_hist: (B, hist, obs_dim) noisy observations, newest last. ``z`` (optional) is
         ``encode(goal)`` computed beforehand."""
         o_n = self.obs_norm(obs_hist)
@@ -352,12 +367,21 @@ class Policy(nn.Module):
             z = run_mlp(lambda x: self.enc(x, self.goal_norm(goal)), o_n)
         elif z is None:
             z = self.encode(goal)
-        a = run_mlp(self.dec, torch.cat((z, o), -1))
+        decoder_input = torch.cat((z, o), -1)
+        if self.terrain_mlp is None:
+            a = run_mlp(self.dec, decoder_input)
+        else:
+            if terrain_scan is None:
+                raise ValueError("Terrain ControlNet requires the current 55-point heading-frame height scan")
+            hidden = run_mlp(self.dec[:-1], decoder_input)
+            a = run_mlp(self.dec[-1], hidden)
         if self.ref_off is not None:
             q_ref = goal[..., self.ref_off : self.ref_off + a.shape[-1]]
             a = a + (q_ref - self.ref_q0) / self.ref_alpha
         if self.kp2q is not None:
             a = a + self.kp2q(goal) / self.kp_alpha
+        if self.terrain_mlp is not None:
+            a = a + run_mlp(self.terrain_mlp, torch.cat((hidden, terrain_scan), -1))
         return a
 
     def latent(self, obs_hist: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
@@ -411,6 +435,8 @@ def policy_kwargs(a_: dict, robot) -> dict:
     """Policy keyword arguments of a run with the training arguments ``a_``."""
     check_pruned(a_, nets_only=True)
     kw = {"ref_skip": policy_ref_skip(a_, robot)}
+    if a_.get("terrain_controlnet"):
+        kw["terrain_controlnet"] = True
     if a_.get("ref_enc", "mlp") != "mlp":
         kw.update(ref_enc=a_["ref_enc"], goal_frames=a_["goal_frames"], xattn_dim=a_.get("xattn_dim", 128),
                   xattn_heads=a_.get("xattn_heads", 4))
@@ -443,3 +469,18 @@ class Critic(nn.Module):
 
     def forward(self, x):
         return run_mlp(self.net, self.norm(x)).squeeze(-1)
+
+    def load_stage8_checkpoint(self, weights, adam=None):
+        """Load the previous Stage 8 input layout with a zero column for the new tracking streak."""
+        w = weights["net.0.weight"]
+        if self.net[0].in_features == w.shape[1] + 1:
+            pad = torch.nn.functional.pad
+            if adam is not None:
+                # FlatAdam stores the first Linear weight first, followed by all other parameters.
+                for key in ("m", "v"):
+                    first, rest = adam[key][:w.numel()].view_as(w), adam[key][w.numel():]
+                    adam[key] = torch.cat((pad(first, (0, 1)).flatten(), rest))
+            weights = {**weights, "net.0.weight": pad(w, (0, 1)),
+                       "norm.mean": pad(weights["norm.mean"], (0, 1)),
+                       "norm.var": pad(weights["norm.var"], (0, 1), value=1.)}
+        self.load_state_dict(weights)

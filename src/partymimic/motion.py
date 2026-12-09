@@ -9,7 +9,7 @@ from typing import Callable
 import numpy as np
 import torch
 
-from . import terrain
+from . import stage8_terrain, terrain
 from .kinematics import Kinematics
 from .robot import MotionArrays, RobotSpec
 from .rotations import mat_to_6d, mm3, mv3, quat_slerp, quat_to_mat, so3_log, yaw_mat
@@ -53,6 +53,10 @@ class MotionLib:
                 n = int(np.floor(np.nextafter(intervals, np.inf))) + 1
             if n < 2:
                 raise ValueError(f"{f}: clip must span at least one policy step")
+            if terrain.controlnet:
+                # Current flat-ground commands start at the centre of the middle pit.
+                p[:, :2] = p[:, :2] - p[0, :2]
+                p[:, 2] += stage8_terrain.BOTTOM
             if src_fps != 1 / CONTROL_DT:
                 t = torch.arange(n, dtype=torch.float64) * (src_fps * CONTROL_DT)
                 i0 = torch.clamp(t.floor().long(), max=T_src - 2)
@@ -97,6 +101,34 @@ class MotionLib:
                     out = kin.forward(self.root_p[s:e], self.root_R[s:e], self.root_v[s:e], self.root_w[s:e], self.q[s:e], self.qd[s:e])
                     bp.append(out[0]), bR.append(out[1]), bv.append(out[2]), bw.append(out[3])
                 self.body_p, self.body_R, self.body_v, self.body_w = torch.cat(bp), torch.cat(bR), torch.cat(bv), torch.cat(bw)
+        self.stair_root_clearance = None
+        if terrain.stage8_stairs:
+            feet = [kin.robot.tracked_bodies.index(n) for n in kin.robot.feet]
+            root_clearance, sole_clearance, route_support = [], [], []
+            for start in range(0, self.num_frames, 8192):
+                frames = slice(start, min(start + 8192, self.num_frames))
+                root = self.root_p[frames]
+                if self.lazy_fk:
+                    rel, rot = kin.pose(self.root_R[frames], self.q[frames], feet)
+                    foot = rel + root.unsqueeze(-2)
+                else:
+                    foot = self.body_p[frames][:, feet]
+                    rot = self.body_R[frames][:, feet]
+                gap, ground = stage8_terrain.sole_surface(foot, rot, kin.sole_samples)
+                if terrain.controlnet:
+                    # The source motion lies on the flat pit-floor datum. Only its visualization
+                    # follows the route. Rewards use the simulated feet to establish actual support.
+                    gap, _ = stage8_terrain.sole_surface(foot, rot, kin.sole_samples, flat_reference=True)
+                    base = stage8_terrain.BOTTOM
+                    route_support.append(stage8_terrain.support_height(root, gap, ground))
+                else:
+                    base = stage8_terrain.support_height(root, gap, ground)
+                root_clearance.append(root[:, 2] - base)
+                sole_clearance.append(gap)
+            self.stair_root_clearance = torch.cat(root_clearance)
+            self.stair_sole_clearance = torch.cat(sole_clearance)
+            if terrain.controlnet:
+                self.route_support_z = torch.cat(route_support)
         # per-frame static goal parts: q, qd, root velocities in the root frame
         Rt = self.root_R.transpose(-1, -2)
         self.root_v_local = (Rt @ self.root_v.unsqueeze(-1)).squeeze(-1)
@@ -163,9 +195,8 @@ class MotionLib:
             for s in range(0, self.num_frames, 65536):
                 f = torch.arange(s, min(s + 65536, self.num_frames), device=self.device)
                 bp, _, bv, _ = self.bodies(f)
-                zf = bp[:, feet, 2]
-                if self.terrain_boxes is not None:  # height above the terrain under the foot
-                    zf = zf - terrain.top(self.terrain_boxes[self.clip_id[f]], bp[:, feet, 0], bp[:, feet, 1])
+                zf = (self.stair_sole_clearance[f] if self.stair_root_clearance is not None
+                      else self.reference_foot_height(bp[:, feet, :], f))
                 z.append(zf), vh.append(bv[:, feet, :2].norm(dim=-1))
         z, vh = torch.cat(z), torch.cat(vh)
         floor = torch.zeros_like(z)
@@ -180,6 +211,25 @@ class MotionLib:
         return self.body_p[f], self.body_R[f], self.body_v[f], self.body_w[f]
 
     terrain_boxes: torch.Tensor | None = None  # --terrain: (num_clips, terrain.BOXES, terrain.BOX), set_terrain
+
+    def height_above_ground(self, points: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
+        x, y, z = points.unbind(-1)
+        if terrain.stage8_stairs:
+            return z - stage8_terrain.height(x, y)
+        if self.terrain_boxes is not None:
+            return z - terrain.top(self.terrain_boxes[self.clip_id[f]], x, y)
+        return z
+
+    def reference_foot_height(self, points: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
+        if terrain.controlnet:
+            return points[..., 2] - stage8_terrain.BOTTOM
+        return self.height_above_ground(points, f)
+
+    def tracking_root(self, f: torch.Tensor) -> torch.Tensor:
+        p = self.root_p[f]
+        if not terrain.controlnet:
+            return p
+        return torch.cat((p[..., :2], (self.route_support_z[f] + self.stair_root_clearance[f]).unsqueeze(-1)), -1)
 
     def set_terrain(self, motion_dir: str) -> int:
         """Load the clips' terrain (terrain.load) before set_ref_contact; returns the number of terrain clips."""

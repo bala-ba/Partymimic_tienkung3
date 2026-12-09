@@ -17,7 +17,7 @@ from mjlab.scene import Scene, SceneCfg
 from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 
-from . import terrain
+from . import stage8_terrain, terrain
 from .dr import DomainRandomizer, XiLayout
 from .mdp import MAX_STEP_REWARD, MDP, flatten_state
 from .motion import CONTROL_DT, MotionLib
@@ -61,12 +61,17 @@ PHYSICS_DT = CONTROL_DT / DECIMATION
 
 
 def make_scene_cfg(robot: RobotSpec, num_envs: int) -> SceneCfg:
+    ground = TerrainEntityCfg(terrain_type="plane")
+    spec_fn = terrain.add_to_spec if terrain.enabled else None
+    if terrain.stage8_stairs:
+        ground = None  # The stair scene supplies its own pit-bottom plane.
+        spec_fn = stage8_terrain.add_to_spec
     return SceneCfg(
         num_envs=num_envs,
         env_spacing=0.0,
-        terrain=TerrainEntityCfg(terrain_type="plane"),
+        terrain=ground,
         entities={"robot": robot.robot_cfg()},
-        spec_fn=terrain.add_to_spec if terrain.enabled else None,
+        spec_fn=spec_fn,
     )
 
 
@@ -176,6 +181,7 @@ class TrackingSim:
         # ---- episode bookkeeping ----
         self.f = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.ep_step = torch.zeros(self.N, dtype=torch.long, device=dev)
+        self.track_steps = torch.zeros(self.N, dtype=torch.int32, device=dev) if terrain.stage8_stairs else None
         self.a_prev = torch.zeros(self.N, self.J, device=dev)
         self.lag_lo = self.lag_hi = 0
         self.prev_target = torch.zeros(self.N, self.J, device=dev)
@@ -256,6 +262,9 @@ class TrackingSim:
         if self.alloc is not None:
             self.alloc.record_mixed(probs)
         bins = torch.multinomial(probs, n, replacement=True)
+        if terrain.controlnet:
+            f = m.clip_start[m.bin_clip[bins]]
+            return f, m.frame_bin[f]
         start = m.bin_start[bins]
         clip_end = m.clip_end[m.bin_clip[bins]]
         end = torch.minimum(start + 50, clip_end)  # keep >= 1 step before the clip end
@@ -272,12 +281,15 @@ class TrackingSim:
         if frames is None:
             frames, bins = self.sample_frames(n)
         else:
+            if terrain.controlnet:
+                frames = self.motion.clip_start[self.motion.clip_id[frames]]
             bins = self.motion.frame_bin[frames]
         m, c = self.motion, self.spec.dr
         p, R, v, w, q, qd = (x.clone() for x in m.ref_state(frames))
         if self.reset_noise:
             u = lambda half: torch.stack([torch.empty(n, device=dev).uniform_(-h, h) for h in half], -1)  # noqa: E731
-            p = p + u(c.reset_pos)
+            if not terrain.controlnet:
+                p = p + u(c.reset_pos)
             R = so3_exp(u(c.reset_rot)) @ R
             v = v + u(c.reset_lin_vel)
             w = w + u(c.reset_ang_vel)
@@ -297,6 +309,8 @@ class TrackingSim:
         self.prev_target[env_ids] = q
         self.f[env_ids] = frames
         self.ep_step.index_fill_(0, env_ids, 0)  # index_fill_: no host sync (see _dev_scalar)
+        if self.track_steps is not None:
+            self.track_steps.index_fill_(0, env_ids, 0)
         self.a_prev.index_fill_(0, env_ids, 0.0)
         self.start_bin[env_ids] = bins
         self.ep_disc_ret.index_fill_(0, env_ids, 0.0)
@@ -322,11 +336,14 @@ class TrackingSim:
         if frames is None:
             frames, bins = self.sample_frames(N, gate=d.any())
         else:
+            if terrain.controlnet:
+                frames = m.clip_start[m.clip_id[frames]]
             bins = m.frame_bin[frames]
         p, R, v, w, q, qd = (x.clone() for x in m.ref_state(frames))
         if self.reset_noise:
             u = lambda half: torch.stack([torch.empty(N, device=dev).uniform_(-h, h) for h in half], -1)  # noqa: E731
-            p = p + u(c.reset_pos)
+            if not terrain.controlnet:
+                p = p + u(c.reset_pos)
             R = so3_exp(u(c.reset_rot)) @ R
             v = v + u(c.reset_lin_vel)
             w = w + u(c.reset_ang_vel)
@@ -360,6 +377,8 @@ class TrackingSim:
         self.prev_target.copy_(torch.where(d1, q, self.prev_target))
         self.f.copy_(torch.where(d, frames, self.f))
         self.ep_step.masked_fill_(d, 0)
+        if self.track_steps is not None:
+            self.track_steps.masked_fill_(d, 0)
         self.a_prev.masked_fill_(d1, 0.0)
         self.start_bin.copy_(torch.where(d, bins, self.start_bin))
         self.ep_disc_ret.masked_fill_(d, 0.0)
@@ -502,7 +521,13 @@ class TrackingSim:
         clip_end = self.motion.clip_end[self.motion.clip_id[f]]
         f1 = torch.minimum(f + 1, clip_end)
         r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True)
-        term = self.mdp.termination(S1, f1)
+        lost_track = None
+        if self.track_steps is not None:
+            previous_track_steps = self.track_steps.clone()
+            margin = self.mdp.track_margin(S1[0], f1)
+            self.track_steps.copy_(self.mdp.advance_track_steps(previous_track_steps, margin))
+            lost_track = self.track_steps >= self.mdp.cfg.stair_track_steps
+        term = self.mdp.termination(S1, f1, support_z=terms.get("support_z"), lost_track=lost_track)
         s, s1 = flatten_state(S), flatten_state(S1)
         # a simulator blow-up (possible under extreme randomization) ends the episode and stays out of the statistics
         bad = ~(torch.isfinite(s1).all(-1) & torch.isfinite(r)) | (s1.abs() > 1e3).any(-1) | (r.abs() > 1e2)
@@ -515,6 +540,8 @@ class TrackingSim:
             "s": s, "a": a.clone(), "a_prev": a_prev, "f": f, "s1": s1, "r": r,
             "term": term, "done": done, "ep_step": ep_step, "xi": xi, "terms": terms, "cut": done,
         }  # fmt: skip
+        if lost_track is not None:
+            out.update(track_steps=previous_track_steps, lost_track=lost_track)
         if self.pipe.stateful:
             out["o"], out["obs_state"] = o, self.pipe.pack(o_state)
         if self.push_enabled:

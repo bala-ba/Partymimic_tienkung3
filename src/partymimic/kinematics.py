@@ -52,6 +52,23 @@ class Kinematics:
         self.off_R = quat_to_mat(torch.tensor(np.array(offs_R), dtype=torch.float32, device=device))
         self.tracked_idx = [bodies.index(n) for n in tracked]
         self.num_bodies = len(bodies)
+        # Bottom of each horizontal sole rail, sampled at heel, middle and toe in foot coordinates.
+        soles = []
+        for foot in robot.feet:
+            points = []
+            for g in np.flatnonzero((m.geom_bodyid == m.body(foot).id) &
+                                    (m.geom_type == mujoco.mjtGeom.mjGEOM_CYLINDER) & (m.geom_contype != 0)):
+                rot = np.empty(9)
+                mujoco.mju_quat2Mat(rot, m.geom_quat[g])
+                axis = rot.reshape(3, 3)[:, 2]
+                if abs(axis[2]) < 1e-4:
+                    bottom = m.geom_pos[g] - [0, 0, m.geom_size[g, 0]]
+                    half = m.geom_size[g, 1] * axis
+                    points.extend((bottom - half, bottom, bottom + half))
+            soles.append(points or [[0., 0., -robot.flat_ankle_height]])
+        count = max(map(len, soles))
+        self.sole_samples = torch.tensor(np.array([s + [s[-1]] * (count - len(s)) for s in soles]),
+                                         dtype=torch.float32, device=device)
         # joint limits (in joint_names order)
         lo, hi = np.zeros(robot.num_joints), np.zeros(robot.num_joints)
         for j in range(m.njnt):

@@ -25,6 +25,7 @@ args = parser.parse_args()
 import torch
 
 import partymimic.networks as networks
+import partymimic.terrain as terrain
 from partymimic.dr import XiLayout
 from partymimic.env import TrackingSim, make_sim
 from partymimic.kinematics import Kinematics
@@ -36,9 +37,12 @@ from partymimic.robot import get_robot
 torch.backends.cuda.matmul.allow_tf32 = True
 dev = "cuda:0"
 _run_args = json.load(open(os.path.join(args.run_dir, "args.json"))) if os.path.exists(os.path.join(args.run_dir, "args.json")) else {}
+terrain.configure(_run_args)
 robot = get_robot(args.robot or _run_args.get("robot", "g1"))
 kin = Kinematics(robot, dev)
 motion = MotionLib.from_dir(_run_args.get("motion_dir") or robot.motion_dir, robot, kin, dev)  # the run's own motion set
+if terrain.enabled:
+    motion.set_terrain(_run_args.get("motion_dir") or robot.motion_dir)
 motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies)
 check_pruned(_run_args, nets_only=True, what=args.run_dir)
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
@@ -75,9 +79,10 @@ def evaluate_group(env: TrackingSim, cks: list[dict]) -> list[dict]:
         o = env.observe()
         hist = o.unsqueeze(1).repeat(1, Hh, 1) if hist is None else torch.cat((hist[:, 1:], o.unsqueeze(1)), 1)
         g = motion.goal(env.f, K)
+        scan = terrain.scan(env.state(), None) if terrain.controlnet else None
         for m, pi in enumerate(pis):
             sl = slice(m * C, (m + 1) * C)
-            a[sl] = pi(hist[sl], g[sl])
+            a[sl] = pi(hist[sl], g[sl], terrain_scan=scan[sl] if scan is not None else None)
         alive = ~env.done_eval.clone()
         out = env.step(a)
         ret += torch.where(alive, out["r"], 0.0)
